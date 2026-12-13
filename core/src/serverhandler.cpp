@@ -539,7 +539,7 @@ void ServerHandler::handle() {
 
             Usage::instance().add(usage_, readBuffer_.size());
             client_->doWrite(readBuffer_);
-            client_->doReadServer();
+            client_->doReadServer(inner->parsedHttpRequest().method() != boost::beast::http::verb::head);
             Usage::instance().add(usage_, client_->readBuffer().size());
 
             if (client_->readBuffer().size() == 0) {

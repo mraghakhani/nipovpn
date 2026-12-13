@@ -51,6 +51,9 @@ bool HTTP::parseHttp() {
     std::string requestStr(streambufToString(buffer_));
     boost::beast::http::request_parser<boost::beast::http::string_body> parser;
     parser.eager(true);
+    // Beast defaults to a 1 MiB body limit; proxied requests carry arbitrary
+    // user uploads, so the limit must not apply.
+    parser.body_limit(boost::none);
     boost::beast::error_code error;
 
     parser.put(boost::asio::buffer(requestStr), error);

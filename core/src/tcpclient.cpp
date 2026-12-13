@@ -5,12 +5,14 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstdlib>
 #include <memory>
 #include <sstream>
 #include <utility>
 #include <vector>
 
 #include "http_utils.hpp"
+#include "timercontext.hpp"
 
 #ifndef _WIN32
 #include <poll.h>
@@ -91,6 +93,16 @@ namespace {
 
 }// namespace
 
+namespace {
+    // How much longer than general.timeout the wait for the server's first
+    // byte may last. The server buffers the whole response before sending it,
+    // so a slow origin needs minutes, while a silent server must still free
+    // the worker. With the default 10 s timeout this is 5 minutes; raise it if
+    // you download larger files in polling mode, at the price of a silent
+    // server holding a worker for longer.
+    constexpr int FirstByteTimeoutFactor = 30;
+}
+
 TCPClient::TCPClient(boost::asio::io_context &io_context,
                      const std::shared_ptr<Config> &config,
                      const std::shared_ptr<Log> &log)
@@ -102,7 +114,7 @@ TCPClient::TCPClient(boost::asio::io_context &io_context,
       sslSocket_(nullptr),
       tlsEnabled_(false),
       resolver_(io_context),
-      timeout_(io_context) {
+      timeout_(TimerContext::io()) {
     end_ = false;
 }
 
@@ -456,23 +468,39 @@ bool TCPClient::doReadAgent() {
             }
         }
 
-        resetTimeout();
-
-        bool ok = false;
-        if (tlsEnabled_) {
-            if (!sslSocket_) {
-                cancelTimeout();
-                log_->write("[" + to_string(uuid_) +
-                                    "] [TCPClient doReadAgent] SSL socket is null",
-                            Log::Level::DEBUG);
-                socketShutdown();
-                return false;
-            }
-
-            ok = HttpUtils::readHttpMessage(*sslSocket_, readBuffer_, error);
-        } else {
-            ok = HttpUtils::readHttpMessage(socket_, readBuffer_, error);
+        if (tlsEnabled_ && !sslSocket_) {
+            log_->write("[" + to_string(uuid_) +
+                                "] [TCPClient doReadAgent] SSL socket is null",
+                        Log::Level::DEBUG);
+            socketShutdown();
+            return false;
         }
+
+        auto readSome = [this](boost::asio::mutable_buffer buffer,
+                               boost::system::error_code &error) -> std::size_t {
+            // Re-arm before every read: the deadline means "the server went
+            // silent", not "the whole payload arrived in time".
+            resetTimeout();
+            return (tlsEnabled_ && sslSocket_) ? sslSocket_->read_some(buffer, error)
+                                               : socket_.read_some(buffer, error);
+        };
+
+        // Headers first, then the payload body. The server always frames
+        // payloads with Content-Length, so no size cap and no read-until-close.
+        //
+        // The server sends nothing until it has the whole response from the
+        // origin, so the first byte can take much longer than the timeout.
+        // Bound that wait generously - a silent server must not pin this
+        // worker forever - and let readSome re-arm the normal timeout before
+        // every read once bytes flow.
+        resetTimeout(std::chrono::seconds(config_->general().timeout * FirstByteTimeoutFactor));
+        if (tlsEnabled_ && sslSocket_) {
+            boost::asio::read_until(*sslSocket_, readBuffer_, "\r\n\r\n", error);
+        } else {
+            boost::asio::read_until(socket_, readBuffer_, "\r\n\r\n", error);
+        }
+
+        const bool ok = !error && http_utils::readRemainingHttpBodyImpl(readBuffer_, error, readSome);
 
         cancelTimeout();
 
@@ -518,7 +546,7 @@ bool TCPClient::doReadAgent() {
     }
 }
 
-void TCPClient::doReadServer() {
+void TCPClient::doReadServer(bool expectBody) {
     boost::system::error_code error;
     end_ = false;
     readBuffer_.consume(readBuffer_.size());
@@ -531,57 +559,110 @@ void TCPClient::doReadServer() {
             return;
         }
 
-        std::array<char, 16384> temp{};
-        resetTimeout();
+        for (;;) {
+            // Bytes may already be buffered (a final response coalesced behind
+            // an interim 1xx reply); only read when the buffer is empty.
+            if (readBuffer_.size() == 0) {
+                std::array<char, 16384> temp{};
+                resetTimeout();
 
-        std::size_t bytes = 0;
-        if (tlsEnabled_ && sslSocket_) {
-            bytes = sslSocket_->read_some(boost::asio::buffer(temp), error);
-        } else {
-            bytes = socket_.read_some(boost::asio::buffer(temp), error);
-        }
+                std::size_t bytes = 0;
+                if (tlsEnabled_ && sslSocket_) {
+                    bytes = sslSocket_->read_some(boost::asio::buffer(temp), error);
+                } else {
+                    bytes = socket_.read_some(boost::asio::buffer(temp), error);
+                }
 
-        cancelTimeout();
+                cancelTimeout();
 
-        if (error == boost::asio::error::eof) {
-            socketShutdown();
-            return;
-        } else if (error) {
-            log_->write("[" + to_string(uuid_) +
-                                "] [TCPClient doReadServer] [error] " + error.message(),
-                        Log::Level::ERROR);
-            socketShutdown();
-            return;
-        }
+                if (error == boost::asio::error::eof) {
+                    socketShutdown();
+                    return;
+                } else if (error) {
+                    log_->write("[" + to_string(uuid_) +
+                                        "] [TCPClient doReadServer] [error] " + error.message(),
+                                Log::Level::ERROR);
+                    socketShutdown();
+                    return;
+                }
 
-        if (bytes == 0) {
-            end_ = true;
-            return;
-        }
+                if (bytes == 0) {
+                    end_ = true;
+                    return;
+                }
 
-        std::ostream os(&readBuffer_);
-        os.write(temp.data(), static_cast<std::streamsize>(bytes));
+                std::ostream os(&readBuffer_);
+                os.write(temp.data(), static_cast<std::streamsize>(bytes));
 
-        end_ = false;
+                end_ = false;
+            }
 
-        if (tlsEnabled_ && sslSocket_) {
-            log_->write("[" + to_string(uuid_) + "] [TCPClient doReadServer] [SRC " +
-                                sslSocket_->lowest_layer().remote_endpoint().address().to_string() +
-                                ":" +
-                                std::to_string(sslSocket_->lowest_layer().remote_endpoint().port()) +
-                                "] [Bytes " + std::to_string(readBuffer_.size()) + "] ",
-                        Log::Level::DEBUG);
-        } else {
-            log_->write("[" + to_string(uuid_) + "] [TCPClient doReadServer] [SRC " +
-                                socket_.remote_endpoint().address().to_string() + ":" +
-                                std::to_string(socket_.remote_endpoint().port()) +
-                                "] [Bytes " + std::to_string(readBuffer_.size()) + "] ",
-                        Log::Level::DEBUG);
+            // A proxied HTTP response can arrive split across reads; complete
+            // headers and body so the local client is not short-changed. Raw
+            // tunnel data (polling mode) has no status line and passes through.
+            std::string current = streambufToString(readBuffer_);
+            if (current.rfind("HTTP/", 0) != 0) {
+                break;
+            }
+
+            resetTimeout();
+            if (current.find("\r\n\r\n") == std::string::npos) {
+                if (tlsEnabled_ && sslSocket_) {
+                    boost::asio::read_until(*sslSocket_, readBuffer_, "\r\n\r\n", error);
+                } else {
+                    boost::asio::read_until(socket_, readBuffer_, "\r\n\r\n", error);
+                }
+                if (error && error != boost::asio::error::eof) {
+                    cancelTimeout();
+                    socketShutdown();
+                    return;
+                }
+            }
+
+            current = streambufToString(readBuffer_);
+            int status = 0;
+            const auto sp = current.find(' ');
+            if (sp != std::string::npos) {
+                status = std::atoi(current.substr(sp + 1, 3).c_str());
+            }
+
+            // Interim responses (e.g. 100 Continue) are not the final reply.
+            // Drop only the interim reply; bytes packed behind it (a coalesced
+            // final response) are reparsed on the next pass without a read.
+            if (status >= 100 && status < 200) {
+                cancelTimeout();
+                readBuffer_.consume(current.find("\r\n\r\n") + 4);
+                continue;
+            }
+
+            // HEAD replies and 204/304 carry no body.
+            if (expectBody && status >= 200 && status != 204 && status != 304) {
+                auto readSome = [this](boost::asio::mutable_buffer b,
+                                       boost::system::error_code &e) -> std::size_t {
+                    // Re-arm before every read: the deadline means "the origin
+                    // went silent", not "the whole body arrived in time".
+                    resetTimeout();
+                    return (tlsEnabled_ && sslSocket_)
+                                   ? sslSocket_->read_some(b, e)
+                                   : socket_.read_some(b, e);
+                };
+                // No size cap: this is the user's own download. A reply with
+                // neither a length nor chunking ends when the origin closes.
+                http_utils::readRemainingHttpBodyImpl(readBuffer_, error, readSome, 0, true);
+                if (error) {
+                    cancelTimeout();
+                    socketShutdown();
+                    return;
+                }
+            }
+            cancelTimeout();
+            break;
         }
 
         copyStreambuf(readBuffer_, buffer_);
 
     } catch (std::exception &error) {
+        cancelTimeout();
         log_->write("[" + to_string(uuid_) +
                             "] [TCPClient doReadServer] [catch read] " + error.what(),
                     Log::Level::DEBUG);
@@ -590,9 +671,14 @@ void TCPClient::doReadServer() {
 }
 
 void TCPClient::resetTimeout() {
-    if (!config_->general().timeout) return;
+    resetTimeout(std::chrono::seconds(config_->general().timeout));
+}
 
-    timeout_.expires_after(std::chrono::seconds(config_->general().timeout));
+void TCPClient::resetTimeout(std::chrono::seconds seconds) {
+    if (!config_->general().timeout) return;
+    if (shutdownForced_) return;
+
+    timeout_.expires_after(seconds);
     timeout_.async_wait(
             [self = shared_from_this()](const boost::system::error_code &error) {
                 self->onTimeout(error);
@@ -612,7 +698,16 @@ void TCPClient::onTimeout(const boost::system::error_code &error) {
                         "] [TCPClient onTimeout] timeout expired",
                 Log::Level::TRACE);
 
-    socketShutdown();
+    emergencyShutdown();
+}
+
+void TCPClient::emergencyShutdown() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (closed_ || shutdownForced_.exchange(true)) return;
+
+    timeout_.cancel();
+    forceSocketShutdown(socket_);
+    if (sslSocket_) forceSocketShutdown(sslSocket_->lowest_layer());
 }
 
 void TCPClient::socketShutdown() {
@@ -656,140 +751,4 @@ void TCPClient::socketShutdown() {
     }
 
     tlsEnabled_ = false;
-}
-
-std::string TCPClient::HttpUtils::toLowerCopy(std::string s) {
-    return http_utils::toLowerCopy(std::move(s));
-}
-
-std::string TCPClient::HttpUtils::extractHeaders(const std::string &msg) {
-    return http_utils::extractHeaders(msg);
-}
-
-std::string TCPClient::HttpUtils::extractBody(const std::string &msg) {
-    return http_utils::extractBody(msg);
-}
-
-bool TCPClient::HttpUtils::parseContentLength(const std::string &headers, std::size_t &value) {
-    return http_utils::parseContentLength(headers, value);
-}
-
-bool TCPClient::HttpUtils::isChunked(const std::string &headers) {
-    return http_utils::isChunked(headers);
-}
-
-bool TCPClient::HttpUtils::readHttpMessage(
-        tcp::socket &stream,
-        boost::asio::streambuf &out,
-        boost::system::error_code &ec) {
-    return readHttpMessageImpl(
-            out,
-            ec,
-            [&stream](boost::asio::mutable_buffer buffer,
-                      boost::system::error_code &error) {
-                return stream.read_some(buffer, error);
-            },
-            [&stream](boost::asio::streambuf &buffer,
-                      boost::system::error_code &error) {
-                boost::asio::read_until(stream, buffer, "\r\n\r\n", error);
-                return !error;
-            });
-}
-
-bool TCPClient::HttpUtils::readHttpMessage(
-        ssl_stream &stream,
-        boost::asio::streambuf &out,
-        boost::system::error_code &ec) {
-    return readHttpMessageImpl(
-            out,
-            ec,
-            [&stream](boost::asio::mutable_buffer buffer,
-                      boost::system::error_code &error) {
-                return stream.read_some(buffer, error);
-            },
-            [&stream](boost::asio::streambuf &buffer,
-                      boost::system::error_code &error) {
-                boost::asio::read_until(stream, buffer, "\r\n\r\n", error);
-                return !error;
-            });
-}
-
-bool TCPClient::HttpUtils::readHttpMessageImpl(
-        boost::asio::streambuf &out,
-        boost::system::error_code &ec,
-        const std::function<std::size_t(
-                boost::asio::mutable_buffer,
-                boost::system::error_code &)> &readSome,
-        const std::function<bool(
-                boost::asio::streambuf &,
-                boost::system::error_code &)> &readHeaders) {
-
-    out.consume(out.size());
-
-    if (!readHeaders(out, ec)) {
-        return false;
-    }
-
-    std::string current = streambufToString(out);
-    std::string headers = extractHeaders(current);
-    std::string body = extractBody(current);
-
-    std::size_t contentLength = 0;
-    if (parseContentLength(headers, contentLength)) {
-        while (body.size() < contentLength) {
-            char tmp[8192];
-            std::size_t remaining =
-                    contentLength - body.size();
-            std::size_t toRead =
-                    std::min<std::size_t>(
-                            sizeof(tmp),
-                            remaining);
-            std::size_t n =
-                    readSome(
-                            boost::asio::buffer(
-                                    tmp,
-                                    toRead),
-                            ec);
-            if (ec) {
-                return false;
-            }
-            if (n == 0) {
-                ec = boost::asio::error::eof;
-                return false;
-            }
-            boost::asio::buffer_copy(
-                    out.prepare(n),
-                    boost::asio::buffer(tmp, n));
-            out.commit(n);
-            body.append(tmp, n);
-        }
-        return true;
-    }
-    if (isChunked(headers)) {
-        while (
-                body.find("\r\n0\r\n\r\n") ==
-                        std::string::npos &&
-                body.find("\r\n0\r\n") ==
-                        std::string::npos) {
-            char tmp[8192];
-            std::size_t n =
-                    readSome(
-                            boost::asio::buffer(tmp),
-                            ec);
-            if (ec) {
-                return false;
-            }
-            if (n == 0) {
-                ec = boost::asio::error::eof;
-                return false;
-            }
-            boost::asio::buffer_copy(
-                    out.prepare(n),
-                    boost::asio::buffer(tmp, n));
-            out.commit(n);
-            body.append(tmp, n);
-        }
-        return true;
-    }
-    return true;
 }

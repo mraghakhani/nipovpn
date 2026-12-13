@@ -49,11 +49,28 @@ void TCPServer::handleAccept(
 
                 connection->tlsSocket().lowest_layer() = std::move(connection->socket());
 
-                if (!connection->doHandshakeServer()) {
-                    log_->write("[TCPServer handleAccept] TLS server handshake failed", Log::Level::ERROR);
-                    connection->socketShutdown();
-                    return;
-                }
+                // Async handshake: a client that connects and sends nothing
+                // must not park a worker thread. The connection timeout runs
+                // on a dedicated timer thread and force-closes stalled
+                // handshakes, which completes this operation with an error.
+                connection->resetTimeout();
+                connection->tlsSocket().async_handshake(
+                        boost::asio::ssl::stream_base::server,
+                        [this, connection](const boost::system::error_code &hsError) {
+                            connection->cancelTimeout();
+                            if (hsError) {
+                                log_->write("[TCPServer handleAccept] TLS server handshake failed",
+                                            Log::Level::ERROR);
+                                connection->socketShutdown();
+                                return;
+                            }
+                            try {
+                                connection->startServer();
+                            } catch (...) {
+                                connection->socketShutdown();
+                            }
+                        });
+                return;
             }
 
             connection->startServer();

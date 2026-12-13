@@ -12,8 +12,11 @@ Needs: python3 with PyYAML, curl and openssl.
 """
 
 import argparse
+import base64
+import concurrent.futures
 import copy
 import hashlib
+import hmac
 import http.server
 import itertools
 import os
@@ -22,6 +25,7 @@ import secrets
 import shutil
 import signal
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -102,6 +106,14 @@ class Origin:
                 self.end_headers()
                 self.wfile.write(body)
 
+            def _raw(self, data):
+                try:
+                    self.wfile.write(data)
+                    self.wfile.flush()
+                except OSError:
+                    pass
+                self.close_connection = True
+
             def do_GET(self):
                 name = urlsplit(self.path).path.strip("/")
                 if name == "slow":
@@ -116,14 +128,122 @@ class Origin:
                             time.sleep(0.1)
                     except OSError:
                         pass
+                elif name == "chunked-trailers":
+                    # Keep-alive: a parser that waits for the wrong end marker
+                    # hangs here instead of completing.
+                    self.wfile.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                                     b"a\r\nhello chun\r\n")
+                    self.wfile.flush()
+                    time.sleep(0.1)
+                    self.wfile.write(b"9\r\nked world\r\n0\r\nX-Check: ok\r\n\r\n")
+                    self.wfile.flush()
+                elif name == "chunked-marker":
+                    # The end marker appears inside the chunk DATA, in the
+                    # first segment; the rest of the chunk arrives later.
+                    self._raw(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"
+                              b"Connection: close\r\n\r\n"
+                              b"d\r\nABC\r\n0\r\n\r\n")
+                    time.sleep(0.1)
+                    try:
+                        self.wfile.write(b"XYZ\r\n0\r\n\r\n")
+                        self.wfile.flush()
+                    except OSError:
+                        pass
+                elif name == "slow-chunked":
+                    # A body that takes longer than the timeout to arrive, with
+                    # no single pause longer than a fraction of it.
+                    self.send_response(200)
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    block = blobs["small"]
+                    for _ in range(8):
+                        self.wfile.write(b"%x\r\n" % len(block) + block + b"\r\n")
+                        self.wfile.flush()
+                        time.sleep(0.5)
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                    self.close_connection = True
+                elif name == "bodyless-keepalive":
+                    # No length, no "Connection: close", no body - and the
+                    # origin keeps the connection open.
+                    self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+                                     b"Connection: keep-alive\r\n\r\n")
+                    self.wfile.flush()
+                    time.sleep(8)
+                    self.close_connection = True
+                elif name == "bodyless-proxy-keepalive":
+                    # Same as bodyless-keepalive, but the promise sits on
+                    # Proxy-Connection, as some proxies send it.
+                    self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+                                     b"Proxy-Connection: keep-alive\r\n\r\n")
+                    self.wfile.flush()
+                    time.sleep(8)
+                    self.close_connection = True
+                elif name == "slow-origin":
+                    # 3 MB over about 3 s, in small pieces so the connection is
+                    # never idle for long.
+                    piece = b"y" * (50 * 1024)
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(60 * len(piece)))
+                    self.end_headers()
+                    for _ in range(60):
+                        self.wfile.write(piece)
+                        self.wfile.flush()
+                        time.sleep(0.05)
+                elif name == "close-unannounced":
+                    # No length, no chunking, no Connection header: the body is
+                    # framed only by the close, and it arrives late.
+                    self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n")
+                    self.wfile.flush()
+                    time.sleep(0.3)
+                    self.wfile.write(b"late-close-framed-body")
+                    self.wfile.flush()
+                    self.close_connection = True
+                elif name == "close-split":
+                    # No length and no chunking: the body ends at close, and it
+                    # arrives in a later segment than the headers.
+                    self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+                                     b"Connection: close\r\n\r\n")
+                    self.wfile.flush()
+                    time.sleep(0.3)
+                    self._raw(b"body-in-second-segment")
+                elif name == "chunked-badsize":
+                    # Invalid hex size, keep-alive: a parser that misreads it
+                    # as the final chunk waits for a blank line that never comes.
+                    self.wfile.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                                     b"zz\r\nhello")
+                    self.wfile.flush()
+                elif name == "chunked-ext":
+                    self._raw(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"
+                              b"Connection: close\r\n\r\n"
+                              b"5;foo=bar\r\nhello\r\n0\r\n\r\n")
+                elif name == "coalesced-100":
+                    # Interim and final reply in a single segment.
+                    self._raw(b"HTTP/1.1 100 Continue\r\n\r\n"
+                              b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"
+                              b"Connection: close\r\n\r\nok")
                 elif name in blobs:
                     self._send(200, blobs[name])
                 else:
                     self._send(404, b"not found")
 
+            def _read_chunked(self):
+                body = b""
+                while True:
+                    size = int(self.rfile.readline().split(b";")[0].strip(), 16)
+                    if size == 0:
+                        # Trailers, if any, end at a blank line.
+                        while self.rfile.readline() not in (b"\r\n", b"\n", b""):
+                            pass
+                        return body
+                    body += self.rfile.read(size)
+                    self.rfile.readline()  # CRLF after the chunk data
+
             def do_POST(self):
-                length = int(self.headers.get("Content-Length", "0"))
-                body = self.rfile.read(length)
+                if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
+                    body = self._read_chunked()
+                else:
+                    body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
                 self._send(200, sha256(body).encode())
 
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -317,9 +437,14 @@ class Env:
 
     # -- traffic
 
-    def curl(self, agent, url, protocol=None, connect=True, data_file=None, timeout=60):
+    def curl(self, agent, url, protocol=None, connect=True, data_file=None, timeout=60, rate=None,
+             chunked=False):
         protocol = protocol or agent.config["agent"].get("protocol") or agent.config["general"]["protocol"]
         cmd = ["curl", "-sS", "--fail", "--max-time", str(timeout), "-o", "-"]
+        if rate:
+            cmd += ["--limit-rate", rate]
+        if chunked:
+            cmd += ["-H", "Transfer-Encoding: chunked"]
         if protocol == "socks5":
             cmd += ["--socks5-hostname", f"127.0.0.1:{agent.port}"]
         else:
@@ -329,7 +454,11 @@ class Env:
         if data_file:
             cmd += ["--data-binary", "@" + data_file, "-H", "Content-Type: application/octet-stream"]
         cmd.append(url)
-        result = subprocess.run(cmd, capture_output=True, timeout=timeout + 10)
+        # Strip inherited proxy env vars: with no_proxy=127.0.0.1 curl would
+        # bypass the agent entirely and talk to the origin directly.
+        clean_env = {k: v for k, v in os.environ.items()
+                     if k.lower() not in ("http_proxy", "https_proxy", "all_proxy", "no_proxy")}
+        result = subprocess.run(cmd, capture_output=True, timeout=timeout + 10, env=clean_env)
         return result.returncode, result.stdout, result.stderr.decode(errors="replace").strip()
 
     @staticmethod
@@ -1057,6 +1186,494 @@ def _(env):
         cfg["server"]["tlsCertFile"], cfg["server"]["tlsKeyFile"] = env.cert, env.key
         node = Node(env, mode, cfg, f"sample_{mode}")
         node.start()
+
+
+# ---------------------------------------------------------------- wedge regressions
+#
+# A server must never park its worker threads in unbounded synchronous
+# socket operations: with threads=2, two stalled peers used to wedge the
+# whole process (no accepts, no logs, SIGTERM ignored). These tests reproduce
+# each stall vector and require the server to stay responsive and exit
+# promptly on SIGTERM.
+
+
+def _tls_connect(port):
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    raw = socket.create_connection(("127.0.0.1", port), timeout=5)
+    return ctx.wrap_socket(raw, server_hostname="nipovpn-test")
+
+
+def _partial_body_request(tls, length=1000):
+    tls.sendall(
+        f"POST /api HTTP/1.1\r\nHost: example.com\r\nContent-Length: {length}\r\n\r\n"
+        .encode() + b"x" * 10)
+
+
+@test("silent connections cannot wedge the server")
+def _(env):
+    cfg = env.base(tls=True, tunnel=True)
+    cfg["server"]["threads"] = 2
+    server = env.server(cfg)
+    agent = env.agent(cfg)
+    silent = []
+    try:
+        # More silent peers than worker threads: they connect and send
+        # nothing. The TLS handshake must not park a worker.
+        for _ in range(6):
+            silent.append(socket.create_connection(("127.0.0.1", server.port), timeout=5))
+        time.sleep(1)
+        # Deterministic probe: a fresh TLS handshake must complete even
+        # while all silent peers are held open. (A proxied request alone can
+        # win the race against the parking on unpatched code.)
+        try:
+            t = _tls_connect(server.port)
+            t.close()
+        except (OSError, ssl.SSLError):
+            raise TestFailure("server wedged by silent connections (TLS handshake stalled)")
+        rc, body, err = env.curl(agent, env.origin.url("/small"), timeout=15)
+        check(rc == 0, f"server wedged by silent connections: {err}")
+        check(body == env.origin.blobs["small"], "corrupt response after silent connections")
+    finally:
+        for s in silent:
+            s.close()
+
+
+@test("stalled request body is closed by timeout and server stays healthy")
+def _(env):
+    cfg = env.base(tls=True, tunnel=True)
+    cfg["general"]["timeout"] = 2
+    cfg["server"]["threads"] = 2
+    server = env.server(cfg)
+    agent = env.agent(cfg)
+    stalled = []
+    try:
+        # Two peers stall mid-body: more than the worker count. The timeout
+        # must fire even while workers are blocked in synchronous reads.
+        for _ in range(2):
+            t = _tls_connect(server.port)
+            _partial_body_request(t)
+            stalled.append(t)
+        deadline = time.time() + 6
+        closed = set()
+        while time.time() < deadline and len(closed) < len(stalled):
+            for i, t in enumerate(stalled):
+                if i in closed:
+                    continue
+                try:
+                    t.settimeout(0.2)
+                    if t.recv(1) == b"":
+                        closed.add(i)  # EOF: server closed it
+                except (ConnectionResetError, BrokenPipeError):
+                    closed.add(i)
+                except (socket.timeout, ssl.SSLError, OSError):
+                    pass  # still open, no data
+            time.sleep(0.1)
+        check(len(closed) == len(stalled), "stalled body connections were not closed by the timeout")
+        rc, body, err = env.curl(agent, env.origin.url("/small"), timeout=15)
+        check(rc == 0, f"server wedged by stalled bodies: {err}")
+    finally:
+        for t in stalled:
+            t.close()
+
+
+@test("oversized Content-Length is rejected without allocating")
+def _(env):
+    cfg = env.base(tls=True, tunnel=True)
+    cfg["general"]["timeout"] = 2
+    server = env.server(cfg)
+    agent = env.agent(cfg)
+    t = _tls_connect(server.port)
+    try:
+        t.sendall(b"POST /api HTTP/1.1\r\nHost: example.com\r\n"
+                  b"Content-Length: 100000000\r\n\r\n")
+        t.settimeout(5)
+        try:
+            data = t.recv(1)
+            check(data == b"", "server kept the oversized-body connection open")
+        except (ConnectionResetError, BrokenPipeError):
+            pass  # reset is fine too
+        except (socket.timeout, ssl.SSLError):
+            raise TestFailure("server neither closed nor reset the oversized-body connection")
+        rc, _, err = env.curl(agent, env.origin.url("/small"), timeout=15)
+        check(rc == 0, f"server unhealthy after oversized Content-Length: {err}")
+    finally:
+        t.close()
+
+
+@test("blackhole destinations time out without wedging the server")
+def _(env):
+    cfg = env.base(tls=True, tunnel=True)
+    cfg["general"]["timeout"] = 2
+    cfg["server"]["threads"] = 2
+    server = env.server(cfg)
+    agent = env.agent(cfg)
+    # Non-routable address: connects hang until the timeout.
+    rc, _, _ = env.curl(agent, "https://10.255.255.1/", timeout=12)
+    check(rc != 0, "blackhole destination unexpectedly succeeded")
+    rc, body, err = env.curl(agent, env.origin.url("/small"), timeout=15)
+    check(rc == 0, f"server wedged after blackhole destination: {err}")
+
+
+@test("SIGTERM exits promptly while peers are stalled")
+def _(env):
+    cfg = env.base(tls=True, tunnel=True)
+    cfg["general"]["timeout"] = 30  # long: shutdown must not wait for it
+    cfg["server"]["threads"] = 2
+    server = env.server(cfg)
+    stalled = []
+    try:
+        # One silent TLS peer and one stalled-body peer: workers would be
+        # parked in synchronous reads on the old code, ignoring SIGTERM.
+        silent = socket.create_connection(("127.0.0.1", server.port), timeout=5)
+        stalled.append(silent)
+        t = _tls_connect(server.port)
+        _partial_body_request(t)
+        stalled.append(t)
+        time.sleep(0.5)
+        server.proc.send_signal(signal.SIGTERM)
+        try:
+            rc = server.proc.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            raise TestFailure("server ignored SIGTERM while peers were stalled")
+        check(rc == 0, f"server exited with {rc} on SIGTERM")
+    finally:
+        for s in stalled:
+            s.close()
+
+
+@test("request deadline does not span body read and destination phases")
+def _(env):
+    # Each phase is under general.timeout, but together they exceed it.
+    # A fake agent (HMAC mode) trickles the decoy body, and the origin waits
+    # before its first response byte. The connection deadline must cover only
+    # the body read; the destination phases have their own per-step timers.
+    cfg = env.base(tls=True, tunnel=False, aes=False)
+    cfg["general"]["timeout"] = 4
+    token = cfg["server"]["users"][0]["token"]
+    server = env.server(cfg)
+
+    class SlowStart(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            time.sleep(3)  # destination phase: 3s < 4s, legal on its own
+            body = b"hello-after-delay"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    origin = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowStart)
+    threading.Thread(target=origin.serve_forever, daemon=True).start()
+    try:
+        inner = (f"GET http://127.0.0.1:{origin.server_address[1]}/ HTTP/1.1\r\n"
+                 f"Host: 127.0.0.1\r\n\r\n").encode()
+        envelope = ("request\n" + secrets.token_hex(16) + "\n").encode() + inner.hex().encode()
+        key = hashlib.sha256(token.encode()).digest()
+        signed = envelope + hmac.new(key, envelope, hashlib.sha256).digest()
+        body = base64.b64encode(signed)
+        head = (f"POST /api HTTP/1.1\r\nHost: example.com\r\n"
+                f"Content-Length: {len(body)}\r\n\r\n").encode()
+        t = _tls_connect(server.port)
+        try:
+            t.sendall(head + body[:len(body) // 2])
+            time.sleep(3)  # body phase: 3s < 4s, legal on its own
+            t.sendall(body[len(body) // 2:])
+            t.settimeout(12)
+            resp = b""
+            while b"\r\n\r\n" not in resp:
+                chunk = t.recv(4096)
+                check(chunk != b"",
+                      "connection killed mid-request: deadline spanned both legal phases")
+                resp += chunk
+            check(b"200" in resp.split(b"\r\n")[0], f"expected 200, got {resp[:60]!r}")
+        finally:
+            t.close()
+    finally:
+        origin.shutdown()
+
+
+@test("large upload over plain HTTP proxy works")
+def _(env):
+    # Forwarded request bodies are user data, not control messages: they
+    # must not be rejected by a control-plane size cap, on agent or server.
+    cfg = env.base(tls=True, tunnel=False, protocol="http")
+    server = env.server(cfg)
+    agent = env.agent(cfg)
+    env.upload_ok(agent, size=2 * 1024 * 1024, connect=False)
+
+
+@test("announced body over the server cap is rejected at once")
+def _(env):
+    cfg = env.base(tls=True, tunnel=True)
+    cfg["general"]["timeout"] = 10
+    server = env.server(cfg)
+    agent = env.agent(cfg)
+    t = _tls_connect(server.port)
+    try:
+        # 300 MiB announced, no body sent. The server cap must reject this
+        # immediately; without it the server waits for the body until the
+        # 10 s deadline, buffering whatever arrives from an unauthenticated peer.
+        t.sendall(b"POST /api HTTP/1.1\r\nHost: example.com\r\n"
+                  b"Content-Length: 314572800\r\n\r\n")
+        t.settimeout(4)
+        try:
+            data = t.recv(1)
+            check(data == b"", "server kept the over-cap connection open")
+        except (ConnectionResetError, BrokenPipeError):
+            pass  # reset is fine too
+        except (socket.timeout, ssl.SSLError):
+            raise TestFailure("server did not reject the over-cap body before the deadline")
+        rc, _, err = env.curl(agent, env.origin.url("/small"), timeout=15)
+        check(rc == 0, f"server unhealthy after over-cap body: {err}")
+    finally:
+        t.close()
+
+
+@test("chunked responses with trailers, marker bytes and extensions survive")
+def _(env):
+    cfg = env.base(tls=True, tunnel=False, protocol="http")
+    cfg["general"]["timeout"] = 3
+    server = env.server(cfg)
+    agent = env.agent(cfg)
+    for name, want in (("chunked-trailers", b"hello chunked world"),
+                       ("chunked-marker", b"ABC\r\n0\r\n\r\nXYZ"),
+                       ("chunked-ext", b"hello")):
+        rc, body, err = env.curl(agent, env.origin.url("/" + name), connect=False, timeout=20)
+        check(rc == 0, f"/{name} failed (curl exit {rc}: {err})")
+        check(body == want, f"/{name} body mismatch: {body[:60]!r}")
+
+
+@test("malformed chunk size is rejected at once")
+def _(env):
+    cfg = env.base(tls=True, tunnel=False, protocol="http")
+    cfg["general"]["timeout"] = 3
+    server = env.server(cfg)
+    agent = env.agent(cfg)
+    start = time.monotonic()
+    rc, _, _ = env.curl(agent, env.origin.url("/chunked-badsize"), connect=False, timeout=15)
+    elapsed = time.monotonic() - start
+    check(rc != 0, "malformed chunk size was not rejected")
+    check(elapsed < 2, f"rejection took {elapsed:.1f}s; parser waited instead of rejecting")
+    rc, _, err = env.curl(agent, env.origin.url("/small"), connect=False, timeout=15)
+    check(rc == 0, f"server unhealthy after malformed chunk size: {err}")
+
+
+@test("slow download outlives the timeout")
+def _(env):
+    # The origin pauses between chunks, so the transfer takes longer than
+    # general.timeout while no single read stalls. The timeout must mean "the
+    # peer went silent", not "the whole body arrived in time".
+    cfg = env.base(tls=True, tunnel=False, protocol="http")
+    cfg["general"]["timeout"] = 3
+    server = env.server(cfg)
+    agent = env.agent(cfg)
+    rc, body, err = env.curl(agent, env.origin.url("/slow-chunked"), connect=False, timeout=40)
+    check(rc == 0, f"slow download failed (curl exit {rc}: {err})")
+    check(len(body) == 8 * env.origin.SIZES["small"],
+          f"slow download delivered {len(body)} bytes, expected {8 * env.origin.SIZES['small']}")
+
+
+@test("slow upload outlives the timeout")
+def _(env):
+    cfg = env.base(tls=True, tunnel=False, protocol="http")
+    cfg["general"]["timeout"] = 3
+    server = env.server(cfg)
+    agent = env.agent(cfg)
+    # 1 MiB at 200 kB/s takes about 5 s, well past the 3 s timeout.
+    env.upload_ok(agent, size=1024 * 1024, connect=False, rate="200k", timeout=60)
+
+
+@test("close-framed response body arrives promptly")
+def _(env):
+    cfg = env.base(tls=True, tunnel=False, protocol="http")
+    cfg["general"]["timeout"] = 10
+    server = env.server(cfg)
+    agent = env.agent(cfg)
+    start = time.monotonic()
+    rc, body, err = env.curl(agent, env.origin.url("/close-split"), connect=False, timeout=30)
+    elapsed = time.monotonic() - start
+    check(rc == 0, f"close-framed response failed (curl exit {rc}: {err})")
+    check(body == b"body-in-second-segment", f"close-framed body mismatch: {body[:60]!r}")
+    check(elapsed < 3, f"close-framed body took {elapsed:.1f}s; the client waited for a close")
+
+
+@test("a silent server does not pin the agent forever")
+def _(env):
+    # The wait for the server's first byte is bounded, so a server that accepts
+    # and never answers frees the worker instead of hanging it.
+    cfg = env.base(tls=True, tunnel=False, protocol="http")
+    cfg["general"]["timeout"] = 1          # the bound is 30 x timeout
+    silent_port = free_port()
+    cfg["agent"]["serverPort"] = silent_port
+
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(env.cert, env.key)
+    listener = socket.socket()
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", silent_port))
+    listener.listen(8)
+    listener.settimeout(0.5)
+    held, stop = [], threading.Event()
+
+    def accept_and_stay_silent():
+        while not stop.is_set():
+            try:
+                held.append(ctx.wrap_socket(listener.accept()[0], server_side=True))
+            except (socket.timeout, ssl.SSLError, OSError):
+                pass
+
+    threading.Thread(target=accept_and_stay_silent, daemon=True).start()
+    agent = env.agent(cfg)
+    try:
+        start = time.monotonic()
+        rc, _, _ = env.curl(agent, env.origin.url("/small"), connect=False, timeout=40)
+        elapsed = time.monotonic() - start
+        check(rc != 0, "the agent answered although the server never replied")
+        # curl gives up at 40s; the agent must end the request before that, or
+        # the wait for the first byte is not bounded at all.
+        check(rc != 28, "curl gave up first: the agent never released the silent server")
+        check(elapsed < 45, f"the agent waited {elapsed:.1f}s for a silent server")
+        check(agent.alive(), "the agent died while waiting for a silent server")
+    finally:
+        stop.set()
+        listener.close()
+        for sock in held:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+@test("origin fetch of 3x the timeout still arrives whole")
+def _(env):
+    # The wait for the server's first byte is bounded, but far above the
+    # timeout: an origin that keeps sending may outlast it.
+    cfg = env.base(tls=True, tunnel=False, protocol="http")
+    cfg["general"]["timeout"] = 1
+    server = env.server(cfg)
+    agent = env.agent(cfg)
+    start = time.monotonic()
+    rc, body, err = env.curl(agent, env.origin.url("/slow-origin"), connect=False, timeout=60)
+    elapsed = time.monotonic() - start
+    check(rc == 0, f"slow origin fetch failed (curl exit {rc}: {err})")
+    check(len(body) == 60 * 50 * 1024, f"slow origin body was cut: {len(body)} bytes")
+    check(elapsed > 2.5, "the origin did not actually take longer than the timeout")
+
+
+@test("close-framed body without an announcement arrives whole")
+def _(env):
+    cfg = env.base(tls=True, tunnel=False, protocol="http")
+    server = env.server(cfg)
+    agent = env.agent(cfg)
+    rc, body, err = env.curl(agent, env.origin.url("/close-unannounced"), connect=False, timeout=30)
+    check(rc == 0, f"unannounced close-framed reply failed (curl exit {rc}: {err})")
+    check(body == b"late-close-framed-body",
+          f"unannounced close-framed body was cut: {body!r}")
+
+
+@test("bodyless reply on a keep-alive connection arrives promptly")
+def _(env):
+    cfg = env.base(tls=True, tunnel=False, protocol="http")
+    cfg["general"]["timeout"] = 3
+    server = env.server(cfg)
+    agent = env.agent(cfg)
+    start = time.monotonic()
+    rc, body, err = env.curl(agent, env.origin.url("/bodyless-keepalive"), connect=False, timeout=30)
+    elapsed = time.monotonic() - start
+    check(rc == 0, f"bodyless reply failed (curl exit {rc}: {err})")
+    check(body == b"", f"bodyless reply carried a body: {body[:40]!r}")
+    check(elapsed < 2, f"bodyless reply took {elapsed:.1f}s; it waited for a close")
+
+
+@test("bodyless reply promising proxy keep-alive arrives promptly")
+def _(env):
+    cfg = env.base(tls=True, tunnel=False, protocol="http")
+    server = env.server(cfg)
+    agent = env.agent(cfg)
+    start = time.monotonic()
+    rc, body, err = env.curl(agent, env.origin.url("/bodyless-proxy-keepalive"),
+                             connect=False, timeout=30)
+    elapsed = time.monotonic() - start
+    check(rc == 0, f"bodyless proxy keep-alive reply failed (curl exit {rc}: {err})")
+    check(body == b"", f"bodyless reply carried a body: {body!r}")
+    check(elapsed < 2, f"bodyless reply took {elapsed:.1f}s; it waited for a close")
+
+
+@test("chunked request body is forwarded whole")
+def _(env):
+    cfg = env.base(tls=True, tunnel=False, protocol="http")
+    server = env.server(cfg)
+    agent = env.agent(cfg)
+    data = os.urandom(512 * 1024)
+    path = os.path.join(env.dir, f"chunked_{secrets.token_hex(4)}.bin")
+    with open(path, "wb") as f:
+        f.write(data)
+    rc, body, err = env.curl(agent, env.origin.url("upload"), connect=False,
+                             data_file=path, chunked=True, timeout=30)
+    check(rc == 0, f"chunked upload failed (curl exit {rc}: {err})")
+    check(body.decode(errors="replace") == sha256(data),
+          "chunked upload body did not reach the origin whole")
+
+
+@test("coalesced 100 Continue and final response both survive")
+def _(env):
+    cfg = env.base(tls=True, tunnel=False, protocol="http")
+    server = env.server(cfg)
+    agent = env.agent(cfg)
+    rc, body, err = env.curl(agent, env.origin.url("/coalesced-100"), connect=False, timeout=20)
+    check(rc == 0, f"coalesced-100 failed (curl exit {rc}: {err})")
+    check(body == b"ok", f"coalesced-100 body mismatch: {body[:60]!r}")
+
+
+@test("connection churn does not break shutdown")
+def _(env):
+    cfg = env.base(tls=True, tunnel=True)
+    cfg["general"]["timeout"] = 30
+    cfg["server"]["threads"] = 2
+    server = env.server(cfg)
+    agent = env.agent(cfg)
+
+    def churn(_):
+        try:
+            t = _tls_connect(server.port)
+            try:
+                _partial_body_request(t)
+                time.sleep(0.02)
+            finally:
+                t.close()
+        except OSError:
+            pass
+
+    # Waves of short-lived connections dying concurrently on both workers:
+    # the registry must stay sound (no crash, no lost shutdown).
+    for _ in range(5):
+        with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+            list(pool.map(churn, range(40)))
+        check(server.alive(), "server died during connection churn")
+    rc, _, err = env.curl(agent, env.origin.url("/small"), timeout=15)
+    check(rc == 0, f"server unhealthy after churn: {err}")
+    # Stalled peers must still not block SIGTERM after all that churn.
+    stalled = []
+    try:
+        silent = socket.create_connection(("127.0.0.1", server.port), timeout=5)
+        stalled.append(silent)
+        t = _tls_connect(server.port)
+        _partial_body_request(t)
+        stalled.append(t)
+        time.sleep(0.3)
+        server.proc.send_signal(signal.SIGTERM)
+        try:
+            rc = server.proc.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            raise TestFailure("server ignored SIGTERM after connection churn")
+        check(rc == 0, f"server exited with {rc} on SIGTERM after churn")
+    finally:
+        for s in stalled:
+            s.close()
 
 
 # ---------------------------------------------------------------- runner

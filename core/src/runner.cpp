@@ -1,5 +1,6 @@
 #include "runner.hpp"
 
+#include "timercontext.hpp"
 #include "usage.hpp"
 
 Runner::Runner(const std::shared_ptr<Config> &config,
@@ -10,8 +11,8 @@ Runner::Runner(const std::shared_ptr<Config> &config,
       work_guard_(boost::asio::make_work_guard(io_context_)),
       running_(true),
       strand_(boost::asio::make_strand(io_context_)),
-      signals_(io_context_),
-      stopSignals_(io_context_),
+      signals_(TimerContext::io()),
+      stopSignals_(TimerContext::io()),
       usageTimer_(io_context_) {}
 
 Runner::~Runner() {
@@ -25,10 +26,12 @@ Runner::~Runner() {
     }
 
     ServerHandler::closeAllSessions();
+    TimerContext::stop();
 }
 
 void Runner::run() {
     try {
+        TimerContext::start();
         log_->write("Config initialized in " + config_->modeToString() + " mode", Log::Level::INFO);
         log_->write(config_->toString(), Log::Level::INFO);
 
@@ -72,7 +75,15 @@ void Runner::workerThread() {
 
 void Runner::stop() {
     running_.store(false);
+    // Cancel pending signal waits (they live on the timer io_context and
+    // would otherwise keep its shutdown drain blocked forever).
+    signals_.cancel();
+    stopSignals_.cancel();
+    // Stop first so no worker can start a new handler (and arm a new timer)
+    // after the emergency sweep; then wake workers blocked in synchronous
+    // socket operations so they can observe the stop and exit.
     io_context_.stop();
+    TCPConnection::emergencyShutdownAll();
 }
 
 void Runner::warnAboutSampleToken() {

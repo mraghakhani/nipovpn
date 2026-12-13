@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "http_utils.hpp"
+#include "timercontext.hpp"
 #include "usage.hpp"
 
 TCPConnection::TCPConnection(boost::asio::io_context &io_context,
@@ -22,7 +23,7 @@ TCPConnection::TCPConnection(boost::asio::io_context &io_context,
       log_(log),
       io_context_(io_context),
       client_(client),
-      timeout_(io_context),
+      timeout_(TimerContext::io()),
       pollTimer_(io_context),
       strand_(boost::asio::make_strand(io_context_)) {
     uuid_ = boost::uuids::random_generator()();
@@ -35,6 +36,53 @@ TCPConnection::TCPConnection(boost::asio::io_context &io_context,
 
 namespace {
     constexpr unsigned int MaxPollDelayMs = 50;
+}
+
+TCPConnection::~TCPConnection() {
+    std::lock_guard<std::mutex> lock(allMutex_);
+    // Our slot must still hold our own (now expired) weak pointer. If the
+    // vector shrank and regrew while we waited for the lock, the slot may
+    // belong to a newer connection - leave it alone.
+    if (allIndex_ >= all_.size() || !all_[allIndex_].expired()) return;
+    // Fill our slot with the last live entry. Expired tails belong to
+    // connections being destroyed concurrently on other threads; drop them
+    // for good so dead slots never accumulate.
+    while (allIndex_ < all_.size()) {
+        auto last = std::move(all_.back());
+        all_.pop_back();
+        if (auto moved = last.lock()) {
+            moved->allIndex_ = allIndex_;
+            all_[allIndex_] = std::move(last);
+            break;
+        }
+    }
+}
+
+std::mutex TCPConnection::allMutex_;
+std::vector<std::weak_ptr<TCPConnection>> TCPConnection::all_;
+
+void TCPConnection::emergencyShutdown() {
+    std::lock_guard<std::mutex> lock(shutdownMutex_);
+    if (closed_.load() || shutdownForced_.exchange(true)) return;
+
+    // Cancel the deadline so shutdown drains don't wait for it to expire.
+    timeout_.cancel();
+    forceSocketShutdown(socket_);
+    if (tlsSocket_) forceSocketShutdown(tlsSocket_->lowest_layer());
+    if (client_) client_->emergencyShutdown();
+}
+
+void TCPConnection::emergencyShutdownAll() {
+    std::vector<pointer> live;
+    {
+        std::lock_guard<std::mutex> lock(allMutex_);
+        for (const auto &w: all_) {
+            if (auto conn = w.lock()) live.push_back(conn);
+        }
+    }
+    for (const auto &conn: live) {
+        conn->emergencyShutdown();
+    }
 }
 
 std::mutex TCPConnection::registryMutex_;
@@ -136,21 +184,6 @@ bool TCPConnection::initTlsServerContext() {
     }
 }
 
-bool TCPConnection::doHandshakeServer() {
-    try {
-        resetTimeout();
-        tlsSocket_->handshake(boost::asio::ssl::stream_base::server);
-        cancelTimeout();
-        return true;
-    } catch (std::exception &error) {
-        cancelTimeout();
-        log_->write("[" + to_string(uuid_) + "] [TCPConnection doHandshakeServer] " + error.what(),
-                    Log::Level::ERROR);
-        socketShutdown();
-        return false;
-    }
-}
-
 void TCPConnection::startAgent() {
     std::lock_guard lock(mutex_);
     client_->uuid_ = uuid_;
@@ -222,7 +255,9 @@ void TCPConnection::doReadServer() {
 
 void TCPConnection::handleReadAgent(const boost::system::error_code &error, size_t) {
     try {
-        cancelTimeout();
+        // Re-arm (not cancel): the synchronous SOCKS5/header/body reads below
+        // run on this worker and must stay covered by a deadline.
+        resetTimeout();
 
         if (error) {
             socketShutdown();
@@ -264,27 +299,27 @@ void TCPConnection::handleReadAgent(const boost::system::error_code &error, size
 
         current = streambufToString(readBuffer_);
 
-        const std::string headers = HttpUtils::extractHeaders(current);
-        const std::string body = HttpUtils::extractBody(current);
+        const std::string headers = http_utils::extractHeaders(current);
 
         const bool isConnect =
                 headers.rfind("CONNECT ", 0) == 0 ||
                 headers.rfind("connect ", 0) == 0;
 
         if (!isConnect) {
-            std::size_t contentLength = 0;
+            auto readSome = [this](boost::asio::mutable_buffer buffer,
+                                   boost::system::error_code &error) -> std::size_t {
+                // Re-arm before every read: the deadline means "the client
+                // went silent", not "the whole upload arrived in time".
+                resetTimeout();
+                return socket_.read_some(buffer, error);
+            };
 
-            if (HttpUtils::parseContentLength(headers, contentLength) &&
-                body.size() < contentLength) {
-                boost::asio::read(socket_,
-                                  readBuffer_,
-                                  boost::asio::transfer_exactly(contentLength - body.size()),
-                                  errorIn);
-
-                if (errorIn && errorIn != boost::asio::error::eof) {
-                    socketShutdown();
-                    return;
-                }
+            // No size cap: this is the local client's own upload. A client that
+            // closes early is tolerated, as before.
+            if (!http_utils::readRemainingHttpBodyImpl(readBuffer_, errorIn, readSome) &&
+                errorIn != boost::asio::error::eof) {
+                socketShutdown();
+                return;
             }
         }
 
@@ -293,6 +328,11 @@ void TCPConnection::handleReadAgent(const boost::system::error_code &error, size
                             std::to_string(socket_.remote_endpoint().port()) + "] [Bytes " +
                             std::to_string(readBuffer_.size()) + "] ",
                     Log::Level::DEBUG);
+
+        // The synchronous local reads above are done; the handler below has
+        // its own per-step timeouts. Keeping this deadline armed would kill
+        // requests whose steps are each legal but sum past general.timeout.
+        cancelTimeout();
 
         AgentHandler::pointer agentHandler_ = AgentHandler::create(
                 readBuffer_,
@@ -370,34 +410,47 @@ void TCPConnection::handleReadAgent(const boost::system::error_code &error, size
     }
 }
 
+namespace {
+    // Decoy bodies arrive from unauthenticated peers; bound how much one
+    // connection may buffer before the HMAC check. The envelope is ~2.7x the
+    // inner request, so this allows roughly 95 MiB uploads.
+    constexpr std::size_t MaxServerBodyBytes = 256ull * 1024 * 1024;
+}
+
 void TCPConnection::handleReadServer(const boost::system::error_code &error, size_t) {
     try {
-        cancelTimeout();
+        // Re-arm (not cancel): the synchronous body read and request handling
+        // below run on this worker and must stay covered by a deadline.
+        resetTimeout();
 
         if (error) {
             socketShutdown();
             return;
         }
 
+        auto readSome = [this](boost::asio::mutable_buffer buffer,
+                               boost::system::error_code &error) -> std::size_t {
+            // Re-arm before every read: the deadline means "the peer went
+            // silent", not "the whole body arrived in time".
+            resetTimeout();
+            return config_->general().tlsEnable ? tlsSocket_->read_some(buffer, error)
+                                                : socket_.read_some(buffer, error);
+        };
+
         boost::system::error_code bodyError;
+        if (!http_utils::readRemainingHttpBodyImpl(
+                    readBuffer_, bodyError, readSome, MaxServerBodyBytes)) {
+            socketShutdown();
+            return;
+        }
+
         std::string remotePeer;
-
         if (config_->general().tlsEnable) {
-            if (!HttpUtils::readRemainingHttpBody(*tlsSocket_, readBuffer_, bodyError)) {
-                socketShutdown();
-                return;
-            }
-
             remotePeer =
                     tlsSocket_->lowest_layer().remote_endpoint().address().to_string() +
                     ":" +
                     std::to_string(tlsSocket_->lowest_layer().remote_endpoint().port());
         } else {
-            if (!HttpUtils::readRemainingHttpBody(socket_, readBuffer_, bodyError)) {
-                socketShutdown();
-                return;
-            }
-
             remotePeer =
                     socket_.remote_endpoint().address().to_string() +
                     ":" +
@@ -411,6 +464,11 @@ void TCPConnection::handleReadServer(const boost::system::error_code &error, siz
                         std::to_string(readBuffer_.size()) +
                         "] ",
                 Log::Level::DEBUG);
+
+        // The synchronous body read above is done; the handler below has
+        // its own per-step timeouts. Keeping this deadline armed would kill
+        // requests whose steps are each legal but sum past general.timeout.
+        cancelTimeout();
 
         ServerHandler::pointer serverHandler_ = ServerHandler::create(
                 readBuffer_,
@@ -749,18 +807,17 @@ void TCPConnection::closeTunnelSession() {
 
 void TCPConnection::resetTimeout() {
     if (!config_->general().timeout) return;
-    if (closed_) return;
+    if (closed_ || shutdownForced_) return;
 
     timeout_.cancel();
 
     timeout_.expires_after(std::chrono::seconds(config_->general().timeout));
 
-    timeout_.async_wait(
-            boost::asio::bind_executor(
-                    strand_,
-                    [self = shared_from_this()](const boost::system::error_code &error) {
-                        self->onTimeout(error);
-                    }));
+    // Runs on the dedicated timer thread: must not queue behind a worker
+    // blocked in a synchronous operation on this connection's strand.
+    timeout_.async_wait([self = shared_from_this()](const boost::system::error_code &error) {
+        self->onTimeout(error);
+    });
 }
 
 void TCPConnection::cancelTimeout() {
@@ -782,10 +839,11 @@ void TCPConnection::onTimeout(const boost::system::error_code &error) {
                         " seconds has passed, and the timeout has expired",
                 Log::Level::TRACE);
 
-    socketShutdown();
+    emergencyShutdown();
 }
 
 void TCPConnection::socketShutdown() {
+    std::lock_guard<std::mutex> lock(shutdownMutex_);
     if (closed_.exchange(true)) {
         return;
     }
@@ -1065,108 +1123,6 @@ void TCPConnection::relayTargetToAgent() {
                     }));
 }
 
-std::string TCPConnection::HttpUtils::toLowerCopy(std::string s) {
-    return http_utils::toLowerCopy(std::move(s));
-}
-
-std::string TCPConnection::HttpUtils::extractHeaders(const std::string &msg) {
-    return http_utils::extractHeaders(msg);
-}
-
-std::string TCPConnection::HttpUtils::extractBody(const std::string &msg) {
-    return http_utils::extractBody(msg);
-}
-
-bool TCPConnection::HttpUtils::parseContentLength(const std::string &headers, std::size_t &value) {
-    return http_utils::parseContentLength(headers, value);
-}
-
-bool TCPConnection::HttpUtils::isChunked(const std::string &headers) {
-    return http_utils::isChunked(headers);
-}
-
-bool TCPConnection::HttpUtils::readRemainingHttpBody(
-        boost::asio::ip::tcp::socket &stream,
-        boost::asio::streambuf &buf,
-        boost::system::error_code &ec) {
-    return readRemainingHttpBodyImpl(
-            buf,
-            ec,
-            [&stream](boost::asio::mutable_buffer buffer, boost::system::error_code &error) {
-                return stream.read_some(buffer, error);
-            });
-}
-
-bool TCPConnection::HttpUtils::readRemainingHttpBody(
-        ssl_stream &stream,
-        boost::asio::streambuf &buf,
-        boost::system::error_code &ec) {
-    return readRemainingHttpBodyImpl(
-            buf,
-            ec,
-            [&stream](boost::asio::mutable_buffer buffer, boost::system::error_code &error) {
-                return stream.read_some(buffer, error);
-            });
-}
-
-bool TCPConnection::HttpUtils::readRemainingHttpBodyImpl(
-        boost::asio::streambuf &buf,
-        boost::system::error_code &ec,
-        const std::function<std::size_t(boost::asio::mutable_buffer,
-                                        boost::system::error_code &)> &readSome) {
-    std::string current = streambufToString(buf);
-    std::string headers = extractHeaders(current);
-    std::string body = extractBody(current);
-
-    std::size_t contentLength = 0;
-
-    if (parseContentLength(headers, contentLength)) {
-        if (body.size() < contentLength) {
-            std::vector<char> tmp(contentLength - body.size());
-            std::size_t total = 0;
-
-            while (total < tmp.size()) {
-                std::size_t n = readSome(
-                        boost::asio::buffer(tmp.data() + total, tmp.size() - total),
-                        ec);
-
-                if (ec) return false;
-                total += n;
-            }
-
-            std::ostream os(&buf);
-            os.write(tmp.data(), static_cast<std::streamsize>(tmp.size()));
-        }
-
-        return true;
-    }
-
-    if (isChunked(headers)) {
-        for (;;) {
-            current = streambufToString(buf);
-
-            auto pos = current.find("\r\n\r\n");
-            if (pos == std::string::npos) return false;
-
-            auto bodyPart = current.substr(pos + 4);
-
-            if (bodyPart.find("\r\n0\r\n\r\n") != std::string::npos ||
-                bodyPart == "0\r\n\r\n") {
-                return true;
-            }
-
-            std::array<char, 4096> tmp{};
-            std::size_t n = readSome(boost::asio::buffer(tmp), ec);
-
-            if (ec) return false;
-
-            std::ostream os(&buf);
-            os.write(tmp.data(), static_cast<std::streamsize>(n));
-        }
-    }
-
-    return true;
-}
 void TCPConnection::startUdpAssociate() {
     boost::system::error_code ec;
     const auto local = socket_.local_endpoint(ec);

@@ -3,6 +3,8 @@
 #include <boost/asio.hpp>
 #include <boost/asio/ssl.hpp>
 #include <boost/uuid/uuid.hpp>
+#include <atomic>
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -43,9 +45,13 @@ public:
 
     bool doReadAgent();
     bool doWrite(boost::asio::streambuf &buffer);
-    void doReadServer();
+    void doReadServer(bool expectBody = true);
 
     void socketShutdown();
+
+    // Timer-thread side of the timeout: raw shutdown(2) only, waking a
+    // worker blocked in a synchronous operation on this client's socket.
+    void emergencyShutdown();
 
     boost::uuids::uuid uuid() const { return uuid_; }
     bool ended() const { return end_; }
@@ -54,35 +60,12 @@ public:
     bool end_;
 
 private:
-    struct HttpUtils {
-        static std::string toLowerCopy(std::string s);
-        static std::string extractHeaders(const std::string &msg);
-        static std::string extractBody(const std::string &msg);
-        static bool parseContentLength(const std::string &headers, std::size_t &value);
-        static bool isChunked(const std::string &headers);
-
-        static bool readHttpMessage(tcp::socket &stream,
-                                    boost::asio::streambuf &out,
-                                    boost::system::error_code &ec);
-
-        static bool readHttpMessage(ssl_stream &stream,
-                                    boost::asio::streambuf &out,
-                                    boost::system::error_code &ec);
-
-        static bool readHttpMessageImpl(
-                boost::asio::streambuf &out,
-                boost::system::error_code &ec,
-                const std::function<std::size_t(boost::asio::mutable_buffer,
-                                                boost::system::error_code &)> &readSome,
-                const std::function<bool(boost::asio::streambuf &,
-                                         boost::system::error_code &)> &readHeaders);
-    };
-
     explicit TCPClient(boost::asio::io_context &io_context,
                        const std::shared_ptr<Config> &config,
                        const std::shared_ptr<Log> &log);
 
     void resetTimeout();
+    void resetTimeout(std::chrono::seconds seconds);
     void cancelTimeout();
     void onTimeout(const boost::system::error_code &error);
 
@@ -103,4 +86,5 @@ private:
     boost::asio::steady_timer timeout_;
     mutable std::mutex mutex_;
     bool closed_ = false;
+    std::atomic_bool shutdownForced_{false};
 };

@@ -33,15 +33,22 @@ public:
                           const std::shared_ptr<Config> &config,
                           const std::shared_ptr<Log> &log,
                           TCPClient::pointer client) {
-        return pointer(new TCPConnection(io_context, config, log, client));
+        auto conn = pointer(new TCPConnection(io_context, config, log, client));
+        {
+            std::lock_guard<std::mutex> lock(allMutex_);
+            conn->allIndex_ = all_.size();
+            all_.push_back(conn);
+        }
+        return conn;
     }
+
+    ~TCPConnection();
 
     boost::asio::ip::tcp::socket &socket();
     inline TCPClient::pointer client() const { return client_; }
     ssl_stream &tlsSocket();
 
     bool initTlsServerContext();
-    bool doHandshakeServer();
 
     inline void writeBuffer(boost::asio::streambuf &buffer) {
         moveStreambuf(buffer, writeBuffer_);
@@ -60,6 +67,15 @@ public:
     void handleReadServer(const boost::system::error_code &error, size_t bytes_transferred);
 
     void socketShutdown();
+
+    void resetTimeout();
+    void cancelTimeout();
+
+    // Timer-thread side of the timeout: raw shutdown(2) only, to wake a
+    // worker blocked in a synchronous operation. The worker then runs the
+    // full socketShutdown() when its operation returns.
+    void emergencyShutdown();
+    static void emergencyShutdownAll();
 
     static std::size_t revokeUsers(const std::vector<std::string> &users);
 
@@ -92,28 +108,6 @@ public:
             std::function<void(const boost::system::error_code &, std::size_t)> done);
 
 private:
-    struct HttpUtils {
-        static std::string toLowerCopy(std::string s);
-        static std::string extractHeaders(const std::string &msg);
-        static std::string extractBody(const std::string &msg);
-        static bool parseContentLength(const std::string &headers, std::size_t &value);
-        static bool isChunked(const std::string &headers);
-
-        static bool readRemainingHttpBody(boost::asio::ip::tcp::socket &stream,
-                                          boost::asio::streambuf &buf,
-                                          boost::system::error_code &ec);
-
-        static bool readRemainingHttpBody(ssl_stream &stream,
-                                          boost::asio::streambuf &buf,
-                                          boost::system::error_code &ec);
-
-        static bool readRemainingHttpBodyImpl(
-                boost::asio::streambuf &buf,
-                boost::system::error_code &ec,
-                const std::function<std::size_t(boost::asio::mutable_buffer,
-                                                boost::system::error_code &)> &readSome);
-    };
-
     explicit TCPConnection(boost::asio::io_context &io_context,
                            const std::shared_ptr<Config> &config,
                            const std::shared_ptr<Log> &log,
@@ -122,8 +116,6 @@ private:
     bool handleSocks5Handshake();
     bool readExactFromClient(void *data, std::size_t size);
 
-    void resetTimeout();
-    void cancelTimeout();
     void onTimeout(const boost::system::error_code &error);
 
     void startTunnelReadFromClient();
@@ -162,12 +154,16 @@ private:
     std::mutex mutex_;
 
     bool end_;
-    bool connect_;
+    std::atomic_bool connect_{false};
     bool tunnelMode_;
     bool tunnelClosed_;
     bool pollInProgress_;
     unsigned int pollDelayMs_;
     std::atomic_bool closed_{false};
+    std::atomic_bool shutdownForced_{false};
+    // Serializes socketShutdown() (worker) against emergencyShutdown()
+    // (timer thread) so a close can never race a raw shutdown.
+    std::mutex shutdownMutex_;
 
     std::string userHint_;
     std::string trackedUser_;
@@ -175,6 +171,10 @@ private:
 
     static std::mutex registryMutex_;
     static std::unordered_map<std::string, std::vector<std::weak_ptr<TCPConnection>>> byUser_;
+
+    static std::mutex allMutex_;
+    static std::vector<std::weak_ptr<TCPConnection>> all_;
+    std::size_t allIndex_ = 0;
 
     bool udpAssociate_ = false;
     // Set when this local connection speaks SOCKS5 (always in socks5 mode,
