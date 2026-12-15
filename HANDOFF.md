@@ -1,0 +1,199 @@
+# NipoVPN — project state and handoff
+
+Working notes for whoever picks this up next. Everything below was verified on this
+machine (macOS 27, arm64) against Debian 13 on the VPS unless marked otherwise.
+
+## Repos and branches
+
+| Remote | URL | Notes |
+| --- | --- | --- |
+| `origin` | https://github.com/MortezaBashsiz/nipovpn | upstream, read-only reference |
+| `fork` | https://github.com/mraghakhani/nipovpn | the user's fork, push here |
+
+- Base: v3.2.0, commit `b6b5f33`.
+- Working branch: `fix/server-thread-wedge`.
+- `bb2bb70` — server thread wedge fix + HTTP body reading rewrite (pushed).
+- Next commit on top of it — performance work (TCP_NODELAY, progress-based write
+  deadline, bounded pipelined relay, new e2e tests).
+- Local repo `~/nipovpn`, build `~/nipovpn/build/core/nipovpn` (`cmake --build build -j8`).
+- No PR opened yet: https://github.com/mraghakhani/nipovpn/pull/new/fix/server-thread-wedge
+
+## How the system fits together
+
+- Server: `nipovpn server /etc/nipovpn/config.yaml`, systemd unit `nipovpn-server`,
+  TLS on 443, self-signed `/etc/nipovpn/server.crt|.key`, logs `/var/log/nipovpn/`.
+- Mac agent: `nipovpn agent ~/nipovpn-agent.yaml`, LaunchAgent
+  `~/Library/LaunchAgents/com.nipovpn.agent.plist` (RunAtLoad + KeepAlive),
+  listens `127.0.0.1:8080`, logs `~/nipovpn-agent.log` (+ `.stdout.log`, `.stderr.log`).
+- Wire protocol: newline/first-line envelope `action\nsession\ndata`; actions
+  `request|open|send|close|udpopen|udpsend|udprecv`; inner request hex-encoded,
+  AES-GCM (key `sha256(token)`, 12-byte nonce, 16-byte tag), HMAC 32 bytes,
+  `BufferSize = 65536`.
+- `tunnelEnable: true` (default) relays raw bytes asynchronously — no hex/base64 on
+  that path. `tunnelEnable: false` is HTTP polling mode (request/response rounds).
+- Request/upload path is hex+base64 expanded (~2.7x); responses are binary.
+- `server.bufferSize` sizes UDP drain and polling `recv` only, **not** the TCP relay.
+
+## Tests
+
+```bash
+/tmp/nipo-venv/bin/python tests/e2e.py --binary build/core/nipovpn            # full suite
+/tmp/nipo-venv/bin/python tests/e2e.py --binary build/core/nipovpn -k "nagle" -k "slow reader"
+```
+
+- Result on current branch: **97 passed, 22 failed, 0 known bugs, 4 known bugs passing** (~107 s).
+- All 22 failures are the known macOS UDP `EMSGSIZE` environment issue, plus the
+  "traffic setting" family; no non-UDP failures.
+- Pristine v3.2.0 baseline for comparison: 78 passed / 36 failed.
+- `/tmp/nipo-venv` had to be created fresh once; installing PyYAML needed the proxy
+  env vars unset.
+- Tests must discriminate: every regression test here was proven to fail on a
+  targeted revert before being accepted.
+
+## Committed server fix (`bb2bb70`)
+
+Root cause of the original wedge: synchronous TLS handshakes and blocking socket
+reads occupied all workers while timers and signal handlers shared their
+`io_context`, so timeouts never fired and SIGTERM could not stop the process.
+
+- Dedicated timer `io_context` + thread (`core/src/timercontext.hpp|.cpp`).
+- Async TLS accept handshake; forced socket shutdown; `emergencyShutdown()`.
+- Shutdown ordering: cancel signals -> stop io_context -> force-shutdown live
+  connections -> drain timer handlers (avoids static-destruction use-after-free).
+- Race-safe connection registry.
+- Unauthenticated server decoy bodies capped at 256 MiB
+  (`MaxServerBodyBytes`), rejected before allocation; agent paths uncapped.
+- `parser.body_limit(boost::none)` — Beast's 1 MiB default removed.
+- One shared HTTP body reader (`readRemainingHttpBodyImpl` in `core/src/http_utils.hpp`):
+  zero-copy `string_view`, real chunked framing with trailers/extensions, malformed
+  size rejection, close-delimited handling, 64 KiB incremental reads, no
+  announced-length pre-allocation.
+- `TCPClient::doReadServer(bool expectBody)`: split headers/bodies, interim `1xx`,
+  coalesced final responses, HEAD/204/304, idle-timeout re-arming.
+- Lengthless replies are treated as bodyless only when keep-alive is explicitly
+  promised (`Connection`/`Proxy-Connection`, `close` wins on either).
+- Bounded first-payload-byte wait = `general.timeout * 30` (5 min at timeout 10).
+
+## Performance work (current uncommitted->committed change)
+
+1. `TCP_NODELAY` on every relayed TCP socket (accepted sockets in `tcpserver.cpp`,
+   outbound plain/TLS lowest-layer sockets in `tcpclient.cpp`). Errors ignored.
+2. Progress-based write deadline instead of one deadline spanning a whole write:
+   sliced 16 KiB writes (`WriteSliceBytes`), `asyncWriteBuffer`/`writeBufferChunk`,
+   `bytesWritten_`/`writeInFlight_`, kernel unsent-byte inspection via
+   `TCPConnection::unsentBytes()` (macOS `SO_NWRITE`, Linux `SIOCOUTQ`), and
+   `onTimeout()` re-arming while the send queue still drains, plus one bounded
+   `drainGrace_` window after it empties.
+3. Bounded pipelined relay (`TCPConnection::RelayPipe` + `pumpRelay`): one read
+   always in flight while writes drain front-to-back, `kMaxQueued = 3` 64 KiB
+   buffers per direction, buffers recycled through a `spare` free list, serialized
+   writes (concurrent `async_write` on one socket is unsafe), errors stop the pipe
+   and `socketShutdown()`. Replaces the four sequential read->write->read loops in
+   `relayClientToServer`, `relayServerToClient`, `relayAgentToTarget`,
+   `relayTargetToAgent`. Memory bound: 3 x 64 KiB x 2 directions per connection plus
+   the in-flight read.
+
+## Measurements behind these decisions
+
+- Route: RTT ~180-200 ms to us9; throughput is extremely volatile, so only
+  interleaved same-window A/B comparisons mean anything. External origins
+  (Cloudflare, OVH) throttle; prefer a loopback origin on the server.
+- Server direct from VPS: 147-184 MB/s. Server CPU during transfer 0-5% of one core.
+  Mac agent CPU 0.4-4.5%. Neither side is CPU bound.
+- Raw iperf3 Mac<->us9: 103 Mbps single stream when healthy, 7.77 Mbps upload;
+  same route later degraded to 1.75-4.2 Mbps. Tunnel 16-64 Mbps, sometimes beating
+  raw TCP. So the tunnel is not the only bottleneck.
+- Pipelining hypothesis evidence: `rwnd_limited` 20-36%, `notsent` ~450-700 KB,
+  raw TCP 48.7-75.8 Mbps while tunnel bulk was 0.30-1.54 MB/s in the same window,
+  four parallel tunnel streams scaled only ~1.8x.
+- `TCP_NODELAY` A/B (isolated server on :8443, agent on :8092, 4 interleaved rounds
+  of 30 tiny requests): p50 205 -> 196 ms, p90 408-422 -> 210-267 ms, outliers
+  8-11/30 -> 0-2/30. Bulk 10 MB throughput unchanged within noise. It is a latency
+  fix, not a throughput fix; expected cost is slightly more small packets.
+- Real receive-window stall proof: an 8 MiB plain-HTTP response read slowly for 3 s
+  with `general.timeout: 1` lost 1.5-1.8 MB on the pre-fix code (3/3 runs) and
+  passes 5/5 with the fix. The old code armed one deadline for the whole response;
+  agent side was the one truncating (server timeout 1 / agent 60 passed, server 60 /
+  agent 1 failed).
+- Pipelining A/B over the WAN (agent-side only, same server, nodejs.org 41.9 MB,
+  interleaved pairs): 2.3-6.3 MB/s with no consistent winner in 4 pairs; an 8-pair
+  follow-up run was aborted. **Throughput benefit is not demonstrated** — route
+  noise dominates. Correctness is covered by the suite.
+
+## Infrastructure
+
+- VPS: `us9` -> `207.148.26.138` (Hostinger), Debian 13.8 x86_64, 1 vCPU, root,
+  key `~/.ssh/hetzner-de`, ssh config `~/.ssh/personal-config`.
+  `ssh -F ~/.ssh/personal-config us9`
+- Server build tree on the VPS: `/root/nipovpn-src`, binary
+  `/root/nipovpn-src/build/core/nipovpn`, deployed to `/usr/bin/nipovpn`.
+- Portable Arch build tree on the VPS: `/root/nipovpn-portable`.
+- Production config `/etc/nipovpn/config.yaml`: `timeout: 10`,
+  `server.threads: 4` (raised from 2; raises plain-HTTP polling concurrency),
+  agent `threads: 16`, agent `protocol: socks5`.
+- Deployed server right now = the `bb2bb70` build. **The performance changes are
+  NOT deployed**, and the server was not rebuilt after them.
+- Rollback: `cp /usr/bin/nipovpn.v3.2.0.bak /usr/bin/nipovpn && systemctl restart
+  nipovpn-server`; config rollback: `/etc/nipovpn/config.yaml.bak-threads2`.
+- UFW has no leftover test rules (5201 and 8443 were removed).
+- Mac test/proxy env: `HTTP_PROXY`/`HTTPS_PROXY=http://127.0.0.1:10808`, `NO_PROXY`
+  includes `127.0.0.1`, `.ir`, `.blubank.ai`, `.websocat.com`. macOS system proxies
+  are disabled. Override inherited `no_proxy` when intentionally sending loopback
+  targets through the agent.
+- Arch deliverable: `~/Downloads/nipovpn-linux-amd64` (28.3 MB,
+  SHA-256 `8df59b16a5d59f5e2803662d0303b39262979fc5fd8acacfacbbd3f48375ae3a`),
+  config `~/Downloads/nipovpn-agent-arch.yaml`. yaml-cpp is statically linked because
+  Debian ships `libyaml-cpp.so.0.8` and Arch `0.9` (ABI mismatch); it needs only
+  `libssl.so.3`, `libcrypto.so.3`, glibc. Install as `nipovpn-agent.service`.
+  **Not yet confirmed running on the Arch box.**
+
+## Open problems / things to be careful about
+
+- **SSH to `us9` stopped working** during this session: the key
+  `~/.ssh/hetzner-de` (RSA `SHA256:L6c54bcYO7i+sMS9GRIqkJQ7iPyNQwTPZVkL+YKHbYA`) is
+  offered and rejected with `Permission denied (publickey,password)`. The server
+  itself is fine — the tunnel still exits through `207.148.26.138` and 443 serves.
+  Likely the key was removed from `/root/.ssh/authorized_keys`, or the provider
+  console changed auth. Fix via the provider's web console / rescue shell.
+- Because of that, the pipelined server binary still needs building and deploying,
+  and the server-side `TCP_NODELAY` is not in production yet.
+- Pre-existing bug, identical on pristine v3.2.0: if the origin dies mid-body, the
+  client waits until its own timeout before failing. Not fixed, deliberately.
+- macOS UDP paths cannot be tested here (23 UDP tests fail with `EMSGSIZE` on both
+  fixed and pristine builds). Windows is untested. The Linux `SIOCOUTQ` branch of
+  `unsentBytes()` has not been executed on Linux.
+- macOS receive-buffer autotuning could not be tested (`sudo` needs a password).
+  Sysctls: `recvspace/sendspace 131072`, `autorcvbufmax/autosndbufmax 4194304`.
+- `TCP_NODELAY` was only measured with both sides changed together; which side
+  matters was not isolated.
+- `addContentLength()` still makes a transient copy of the body, deferred.
+- Server decoy-body cap is 256 MiB (~95 MiB inner upload after the ~2.7x envelope).
+- A future Debian package upgrade will overwrite `/usr/bin/nipovpn`; there is no
+  guard yet.
+- Server is systemd, not Docker. Docker was only tried as a build environment and
+  abandoned (OrbStack registry RBAC, ECR rate limits).
+
+## Suggested next steps
+
+1. Regain SSH access to `us9`, then build and deploy the performance commit:
+   sync the tree, `cmake -S . -B build -DCMAKE_BUILD_TYPE=Release`,
+   `cmake --build build --target nipovpn`, install to `/usr/bin/nipovpn`, restart
+   the service, and re-verify tunnel exit IP + a large transfer.
+2. Re-run the interleaved WAN A/B (pipelined vs non-pipelined agent, and
+   pre/post-deploy server) with more pairs and a loopback origin on the server, so
+   route noise stops dominating.
+3. Open the PR (or merge) once the user asks; nothing has been merged to upstream.
+4. Confirm the Arch binary under `nipovpn-agent.service`; check that
+   `agent.protocol` is `mixed` or `http` when testing an HTTP proxy.
+5. Optional hardening: guard against package upgrades overwriting `/usr/bin/nipovpn`;
+   fix the origin-died-mid-body hang; test the Linux `SIOCOUTQ` path.
+
+## Gotchas that cost time
+
+- `pkill -f` over SSH can match and kill the SSH session itself — use exact PIDs.
+- GitHub push needs `git -c credential.helper='!gh auth git-credential'` with the
+  proxy env vars unset (osxkeychain path fails).
+- macOS DYLD interposition does not reliably intercept Boost.Asio `accept`/`connect`;
+  use real experimental binaries for socket-option A/B.
+- Keep the experimental server/agent on separate ports (:8443 / :8092) and re-check
+  `lsof -nP -iTCP:<port> -sTCP:LISTEN` before measuring.

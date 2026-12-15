@@ -87,7 +87,10 @@ class Origin:
     (GET http://host/path), which an HTTP proxy forwards unchanged.
     """
 
-    SIZES = {"small": 64 * 1024, "mid": 512 * 1024, "big": 2 * 1024 * 1024}
+    SIZES = {"small": 64 * 1024, "mid": 512 * 1024, "big": 2 * 1024 * 1024,
+             # Larger than the kernel socket buffers: a writer of this body
+             # stays blocked until the reader actually drains it.
+             "huge": 8 * 1024 * 1024}
 
     def __init__(self):
         self.blobs = {name: os.urandom(size) for name, size in self.SIZES.items()}
@@ -1676,6 +1679,56 @@ def _(env):
             s.close()
 
 
+@test("nagle is disabled on every relayed tcp socket")
+def _(env):
+    cfg = env.base(tls=True, tunnel=True, protocol="socks5")
+    cfg["log"]["logLevel"] = "DEBUG"
+    server = env.server(cfg)
+    agent = env.agent(cfg)
+    env.download_ok(agent, "small")
+    # Both roles accept one socket and open one outbound socket per request:
+    # the local client, the peer, and (on the server) the origin.
+    agent.wait_for_log(r"TCP_NODELAY enabled", count=2, timeout=10)
+    server.wait_for_log(r"TCP_NODELAY enabled", count=2, timeout=10)
+
+
+@test("a slow reader does not lose a large plain-HTTP response")
+def _(env):
+    cfg = env.base(tls=True, tunnel=True, protocol="http")
+    cfg["general"]["timeout"] = 1
+    server = env.server(cfg)
+    agent = env.agent(cfg)
+
+    sock = socket.create_connection(("127.0.0.1", agent.port), timeout=60)
+    sock.settimeout(30)
+    sock.sendall(("GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+                  % env.origin.url("huge")).encode())
+
+    # Read slowly for well over the 1 s deadline, so the agent is blocked
+    # mid-write, then drain at full speed so the tail cannot be the problem.
+    data = b""
+    slow_until = time.monotonic() + 3.0
+    while time.monotonic() < slow_until:
+        chunk = sock.recv(64 * 1024)
+        if not chunk:
+            break
+        data += chunk
+        time.sleep(0.2)
+    while True:
+        chunk = sock.recv(1 << 20)
+        if not chunk:
+            break
+        data += chunk
+    sock.close()
+
+    head, _, body = data.partition(b"\r\n\r\n")
+    check(head.startswith(b"HTTP/1."), f"no response: {head[:80]!r}")
+    expected = env.origin.blobs["huge"]
+    check(len(body) == len(expected),
+          f"slow reader lost the response: got {len(body)} of {len(expected)} bytes")
+    check(sha256(body) == sha256(expected), "slow reader got a corrupted body")
+
+
 # ---------------------------------------------------------------- runner
 
 
@@ -1771,3 +1824,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

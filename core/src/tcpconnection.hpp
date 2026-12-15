@@ -71,6 +71,15 @@ public:
     void resetTimeout();
     void cancelTimeout();
 
+    // Writes writeBuffer_ in slices, re-arming the idle deadline before each
+    // one: a large body over a slow link must not be killed while it is still
+    // making progress.
+    void asyncWriteBuffer(bool useTls,
+                          const std::function<void(const boost::system::error_code &)> &done);
+
+    void writeBufferChunk(bool useTls,
+                          const std::function<void(const boost::system::error_code &, std::size_t)> &handler);
+
     // Timer-thread side of the timeout: raw shutdown(2) only, to wake a
     // worker blocked in a synchronous operation. The worker then runs the
     // full socketShutdown() when its operation returns.
@@ -86,6 +95,35 @@ public:
 
     void relayAgentToTarget();
     void relayTargetToAgent();
+
+    // One direction of a relay. Reads keep flowing while writes drain in
+    // order, so a slow writer no longer stalls the reader (and with it the
+    // peer's receive window). Only one read is ever in flight, which keeps
+    // the byte order; writes go out front to back.
+    struct RelayPipe {
+        using Buffer = std::shared_ptr<std::array<char, BufferSize>>;
+        static constexpr std::size_t kMaxQueued = 3;
+
+        std::deque<std::pair<Buffer, std::size_t>> ready;
+        std::vector<Buffer> spare;
+        bool reading = false;
+        bool writing = false;
+        bool stopped = false;
+    };
+
+    using RelayReadStart = std::function<void(
+            std::array<char, BufferSize> &,
+            const std::function<void(const boost::system::error_code &, std::size_t)> &)>;
+
+    using RelayWriteStart = std::function<void(
+            const char *,
+            std::size_t,
+            const std::function<void(const boost::system::error_code &)> &)>;
+
+    void pumpRelay(RelayPipe &pipe,
+                   bool account,
+                   const RelayReadStart &startRead,
+                   const RelayWriteStart &startWrite);
 
     std::mutex relayMutex_;
 
@@ -117,6 +155,11 @@ private:
     bool readExactFromClient(void *data, std::size_t size);
 
     void onTimeout(const boost::system::error_code &error);
+
+    // Bytes handed to the kernel but not yet delivered to the peer. A write
+    // completes as soon as the kernel accepts it, so a slow reader can still
+    // be draining a finished write when the idle deadline fires.
+    std::size_t unsentBytes();
 
     void startTunnelReadFromClient();
     void startTunnelPollServer();
@@ -188,4 +231,17 @@ private:
 
     std::array<char, BufferSize> downstreamBuf_;
     std::array<char, BufferSize> upstreamBuf_;
+
+    RelayPipe downstream_;
+    RelayPipe upstream_;
+
+    // Progress the timer thread may read without racing the worker.
+    std::atomic<std::size_t> bytesWritten_{0};
+    std::atomic_bool writeInFlight_{false};
+
+    // What the last expiry saw, to tell a draining peer from a stalled one.
+    std::size_t lastUnsentBytes_ = 0;
+    std::size_t lastBytesWritten_ = 0;
+    // One extra window granted after the send queue drains.
+    int drainGrace_ = 0;
 };

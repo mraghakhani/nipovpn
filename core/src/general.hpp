@@ -28,6 +28,9 @@
 #include <vector>
 
 static constexpr std::size_t BufferSize = 65536;
+// Writes go out in slices this size so the idle deadline can follow progress:
+// one huge write would block for as long as the peer needs to drain it.
+static constexpr std::size_t WriteSliceBytes = 16 * 1024;
 static constexpr std::size_t MinTokenLength = 32;
 static constexpr const char *SampleToken = "af445adb-2434-4975-9445-2c1b2231";
 

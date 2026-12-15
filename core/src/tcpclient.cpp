@@ -243,6 +243,22 @@ bool TCPClient::doConnect(const std::string &dstIp, unsigned short dstPort) {
             return false;
         }
 
+        {
+            // Nagle holds a small write back until the previous data is acked,
+            // which costs a full round trip on a high-latency link.
+            boost::system::error_code noDelayError;
+            if (tlsEnabled_ && sslSocket_) {
+                sslSocket_->lowest_layer().set_option(boost::asio::ip::tcp::no_delay(true), noDelayError);
+            } else {
+                socket_.set_option(boost::asio::ip::tcp::no_delay(true), noDelayError);
+            }
+            if (!noDelayError) {
+                log_->write("[" + to_string(uuid_) +
+                                    "] [TCPClient doConnect] TCP_NODELAY enabled",
+                            Log::Level::DEBUG);
+            }
+        }
+
         log_->write("[" + to_string(uuid_) +
                             "] [TCPClient doConnect] connected",
                     Log::Level::DEBUG);
@@ -408,22 +424,39 @@ bool TCPClient::doWrite(boost::asio::streambuf &buffer) {
         }
 
         boost::system::error_code error;
-        resetTimeout();
 
-        if (tlsEnabled_ && sslSocket_) {
-            log_->write("[" + to_string(uuid_) +
-                                "] [TCPClient doWrite] [SSL] [Bytes " +
-                                std::to_string(writeBuffer_.size()) + "]",
-                        Log::Level::DEBUG);
+        log_->write("[" + to_string(uuid_) +
+                            "] [TCPClient doWrite] " +
+                            (tlsEnabled_ && sslSocket_ ? "[SSL]" : "[TCP]") +
+                            " [Bytes " + std::to_string(writeBuffer_.size()) + "]",
+                    Log::Level::DEBUG);
 
-            boost::asio::write(*sslSocket_, writeBuffer_, error);
-        } else {
-            log_->write("[" + to_string(uuid_) +
-                                "] [TCPClient doWrite] [TCP] [Bytes " +
-                                std::to_string(writeBuffer_.size()) + "]",
-                        Log::Level::DEBUG);
+        // Write in slices, re-arming the idle deadline before each one: a large
+        // body over a slow link must not be killed while it is still making
+        // progress.
+        while (writeBuffer_.size() > 0 && !error) {
+            resetTimeout();
 
-            boost::asio::write(socket_, writeBuffer_, error);
+            const auto data = writeBuffer_.data();
+            const auto chunk = boost::asio::buffer(
+                    data.data(),
+                    std::min(data.size(), WriteSliceBytes));
+
+            const std::size_t written =
+                    (tlsEnabled_ && sslSocket_)
+                            ? sslSocket_->write_some(chunk, error)
+                            : socket_.write_some(chunk, error);
+
+            if (error) {
+                break;
+            }
+
+            if (written == 0) {
+                error = boost::asio::error::operation_aborted;
+                break;
+            }
+
+            writeBuffer_.consume(written);
         }
 
         cancelTimeout();

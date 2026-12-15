@@ -39,6 +39,15 @@ void TCPServer::handleAccept(
             return;
         }
 
+        // Nagle holds a small write back until the previous data is acked,
+        // which costs a full round trip on a high-latency link. Relay traffic
+        // is a stream of small writes, so disable it.
+        boost::system::error_code noDelayError;
+        connection->socket().set_option(boost::asio::ip::tcp::no_delay(true), noDelayError);
+        if (!noDelayError) {
+            log_->write("[TCPServer handleAccept] TCP_NODELAY enabled", Log::Level::DEBUG);
+        }
+
         if (config_->runMode() == RunMode::server) {
             if (config_->general().tlsEnable) {
                 if (!connection->initTlsServerContext()) {

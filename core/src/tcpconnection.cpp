@@ -8,6 +8,11 @@
 #include <utility>
 #include <vector>
 
+#ifndef _WIN32
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#endif
+
 #include "http_utils.hpp"
 #include "timercontext.hpp"
 #include "usage.hpp"
@@ -366,43 +371,38 @@ void TCPConnection::handleReadAgent(const boost::system::error_code &error, size
             return;
         }
 
-        resetTimeout();
+        asyncWriteBuffer(
+                false,
+                [self = shared_from_this()](const boost::system::error_code &ec) {
+                    self->cancelTimeout();
 
-        boost::asio::async_write(
-                socket_,
-                writeBuffer_.data(),
-                boost::asio::bind_executor(
-                        strand_,
-                        [self = shared_from_this()](const boost::system::error_code &ec, std::size_t) {
-                            self->cancelTimeout();
+                    if (ec) {
+                        self->socketShutdown();
+                        return;
+                    }
 
-                            if (ec) {
-                                self->socketShutdown();
-                                return;
+                    if (self->connect_) {
+                        self->tunnelClosed_ = false;
+
+                        if (self->config_->general().tunnelEnable) {
+                            self->enableDirectTunnelMode();
+                            self->relayClientToServer();
+                            self->relayServerToClient();
+                        } else {
+                            if (!self->config_->agent().connectionReuse) {
+                                self->client_->socketShutdown();
                             }
 
-                            if (self->connect_) {
-                                self->tunnelClosed_ = false;
+                            self->pollDelayMs_ = self->config_->agent().pullTimeout;
+                            self->startTunnelReadFromClient();
+                            self->startTunnelPollServer();
+                        }
 
-                                if (self->config_->general().tunnelEnable) {
-                                    self->enableDirectTunnelMode();
-                                    self->relayClientToServer();
-                                    self->relayServerToClient();
-                                } else {
-                                    if (!self->config_->agent().connectionReuse) {
-                                        self->client_->socketShutdown();
-                                    }
+                        return;
+                    }
 
-                                    self->pollDelayMs_ = self->config_->agent().pullTimeout;
-                                    self->startTunnelReadFromClient();
-                                    self->startTunnelPollServer();
-                                }
-
-                                return;
-                            }
-
-                            self->doReadAgent();
-                        }));
+                    self->doReadAgent();
+                });
     } catch (std::exception &error) {
         log_->write("[" + to_string(uuid_) + "] [TCPConnection handleReadAgent] [catch read] " + error.what(),
                     Log::Level::DEBUG);
@@ -491,13 +491,10 @@ void TCPConnection::handleReadServer(const boost::system::error_code &error, siz
             return;
         }
 
-        resetTimeout();
-
         auto writeHandler =
                 [self = shared_from_this(), keepAlive = serverHandler_->keepAlive_,
                  udp = serverHandler_->udp_, user = serverHandler_->userName()](
-                        const boost::system::error_code &ec,
-                        std::size_t) {
+                        const boost::system::error_code &ec) {
                     self->cancelTimeout();
 
                     if (ec) {
@@ -524,17 +521,7 @@ void TCPConnection::handleReadServer(const boost::system::error_code &error, siz
                     }
                 };
 
-        if (config_->general().tlsEnable) {
-            boost::asio::async_write(
-                    *tlsSocket_,
-                    writeBuffer_.data(),
-                    boost::asio::bind_executor(strand_, writeHandler));
-        } else {
-            boost::asio::async_write(
-                    socket_,
-                    writeBuffer_.data(),
-                    boost::asio::bind_executor(strand_, writeHandler));
-        }
+        asyncWriteBuffer(config_->general().tlsEnable && tlsSocket_, writeHandler);
     } catch (std::exception &error) {
         log_->write(
                 "[" + to_string(uuid_) +
@@ -805,6 +792,62 @@ void TCPConnection::closeTunnelSession() {
     postTunnelAction("close", "");
 }
 
+void TCPConnection::writeBufferChunk(
+        bool useTls,
+        const std::function<void(const boost::system::error_code &, std::size_t)> &handler) {
+    // Re-arm before every slice: the deadline means "the peer stopped
+    // reading", not "the whole body was delivered in time".
+    resetTimeout();
+
+    const auto data = writeBuffer_.data();
+    const auto chunk = boost::asio::buffer(
+            data.data(),
+            std::min(data.size(), WriteSliceBytes));
+
+    if (useTls && tlsSocket_) {
+        tlsSocket_->async_write_some(chunk, boost::asio::bind_executor(strand_, handler));
+        return;
+    }
+
+    socket_.async_write_some(chunk, boost::asio::bind_executor(strand_, handler));
+}
+
+void TCPConnection::asyncWriteBuffer(
+        bool useTls,
+        const std::function<void(const boost::system::error_code &)> &done) {
+    auto self = shared_from_this();
+
+    writeInFlight_ = true;
+
+    writeBufferChunk(
+            useTls,
+            [self, useTls, done](const boost::system::error_code &ec, std::size_t bytes) {
+                if (ec) {
+                    self->writeInFlight_ = false;
+                    done(ec);
+                    return;
+                }
+
+                if (bytes == 0) {
+                    // Never spin on a write that reports no progress.
+                    self->writeInFlight_ = false;
+                    done(boost::asio::error::operation_aborted);
+                    return;
+                }
+
+                self->writeBuffer_.consume(bytes);
+                self->bytesWritten_ += bytes;
+
+                if (self->writeBuffer_.size() == 0) {
+                    self->writeInFlight_ = false;
+                    done(ec);
+                    return;
+                }
+
+                self->asyncWriteBuffer(useTls, done);
+            });
+}
+
 void TCPConnection::resetTimeout() {
     if (!config_->general().timeout) return;
     if (closed_ || shutdownForced_) return;
@@ -827,11 +870,72 @@ void TCPConnection::cancelTimeout() {
     timeout_.cancel();
 }
 
+std::size_t TCPConnection::unsentBytes() {
+    int fd = -1;
+
+    if (tlsSocket_ && tlsSocket_->lowest_layer().is_open()) {
+        fd = tlsSocket_->lowest_layer().native_handle();
+    } else if (socket_.is_open()) {
+        fd = socket_.native_handle();
+    }
+
+    if (fd < 0) {
+        return 0;
+    }
+
+#if defined(__APPLE__)
+    int pending = 0;
+    socklen_t length = sizeof(pending);
+    if (getsockopt(fd, SOL_SOCKET, SO_NWRITE, &pending, &length) == 0 && pending > 0) {
+        return static_cast<std::size_t>(pending);
+    }
+#elif defined(__linux__)
+    int pending = 0;
+    if (ioctl(fd, SIOCOUTQ, &pending) == 0 && pending > 0) {
+        return static_cast<std::size_t>(pending);
+    }
+#endif
+
+    return 0;
+}
+
 void TCPConnection::onTimeout(const boost::system::error_code &error) {
     if (error == boost::asio::error::operation_aborted) return;
     if (error) return;
     if (connect_) return;
     if (closed_) return;
+
+    // A finished write can still be draining: closing now would cut the tail
+    // off a response the peer is reading. Keep waiting while the send queue
+    // shrinks, and give up once it stops shrinking.
+    // A write completes as soon as the kernel accepts it, so the deadline can
+    // fire while a body is still on its way to the peer. Keep waiting while
+    // something is outstanding and it is still moving; give up once it stops.
+    const std::size_t unsent = unsentBytes();
+    const std::size_t written = bytesWritten_.load();
+    const bool outstanding = unsent > 0 || writeInFlight_.load();
+    const bool progress = unsent != lastUnsentBytes_ || written != lastBytesWritten_;
+
+    if (outstanding && progress) {
+        drainGrace_ = 1;
+        lastUnsentBytes_ = unsent;
+        lastBytesWritten_ = written;
+        resetTimeout();
+        return;
+    }
+
+    if (!outstanding && drainGrace_ > 0) {
+        // The queue just emptied, but the peer may still be reading what the
+        // kernel already handed it. Give it one more window before closing.
+        --drainGrace_;
+        lastUnsentBytes_ = unsent;
+        lastBytesWritten_ = written;
+        resetTimeout();
+        return;
+    }
+
+    lastUnsentBytes_ = unsent;
+    lastBytesWritten_ = written;
 
     log_->write("[" + to_string(uuid_) +
                         "] [TCPConnection onTimeout] [expiration] " +
@@ -991,36 +1095,94 @@ void TCPConnection::asyncReadFromAgentServerConnection(
             boost::asio::bind_executor(strand_, done));
 }
 
+void TCPConnection::pumpRelay(RelayPipe &pipe,
+                               bool account,
+                               const RelayReadStart &startRead,
+                               const RelayWriteStart &startWrite) {
+    if (pipe.stopped) {
+        return;
+    }
+
+    // Keep one read in flight whenever there is room to hold its result, so
+    // the peer keeps filling our receive window while a write is draining.
+    if (!pipe.reading && pipe.ready.size() < RelayPipe::kMaxQueued) {
+        RelayPipe::Buffer buffer;
+        if (!pipe.spare.empty()) {
+            buffer = pipe.spare.back();
+            pipe.spare.pop_back();
+        } else {
+            buffer = std::make_shared<std::array<char, BufferSize>>();
+        }
+
+        pipe.reading = true;
+
+        startRead(*buffer,
+                  [self = shared_from_this(), &pipe, account, buffer, startRead, startWrite](
+                          const boost::system::error_code &ec,
+                          std::size_t bytes) {
+                      pipe.reading = false;
+
+                      if (ec || bytes == 0) {
+                          pipe.stopped = true;
+                          self->socketShutdown();
+                          return;
+                      }
+
+                      if (account) {
+                          Usage::instance().add(self->usage_, bytes);
+                      }
+
+                      pipe.ready.emplace_back(buffer, bytes);
+                      self->pumpRelay(pipe, account, startRead, startWrite);
+                  });
+    }
+
+    // One writer at a time, front to back: order is the wire order.
+    if (!pipe.writing && !pipe.ready.empty()) {
+        auto front = pipe.ready.front();
+        pipe.ready.pop_front();
+        pipe.writing = true;
+
+        startWrite(front.first->data(),
+                   front.second,
+                   [self = shared_from_this(), &pipe, account, buffer = front.first, startRead, startWrite](
+                           const boost::system::error_code &ec) {
+                       pipe.writing = false;
+                       pipe.spare.push_back(buffer);
+
+                       if (ec) {
+                           pipe.stopped = true;
+                           self->socketShutdown();
+                           return;
+                       }
+
+                       self->pumpRelay(pipe, account, startRead, startWrite);
+                   });
+    }
+}
+
 void TCPConnection::relayClientToServer() {
     if (tunnelClosed_ || !socket_.is_open() || !client_->isOpen()) {
         socketShutdown();
         return;
     }
 
-    socket_.async_read_some(
-            boost::asio::buffer(downstreamBuf_),
-            boost::asio::bind_executor(
-                    strand_,
-                    [self = shared_from_this()](
-                            const boost::system::error_code &ec,
-                            std::size_t bytes) {
-                        if (ec || bytes == 0) {
-                            self->socketShutdown();
-                            return;
-                        }
-
-                        self->asyncWriteToAgentServerConnection(
-                                self->downstreamBuf_.data(),
-                                bytes,
-                                [self](const boost::system::error_code &werr) {
-                                    if (werr) {
-                                        self->socketShutdown();
-                                        return;
-                                    }
-
-                                    self->relayClientToServer();
-                                });
-                    }));
+    pumpRelay(
+            downstream_,
+            false,
+            [self = shared_from_this()](
+                    std::array<char, BufferSize> &buffer,
+                    const std::function<void(const boost::system::error_code &, std::size_t)> &done) {
+                self->socket_.async_read_some(
+                        boost::asio::buffer(buffer),
+                        boost::asio::bind_executor(self->strand_, done));
+            },
+            [self = shared_from_this()](
+                    const char *data,
+                    std::size_t bytes,
+                    const std::function<void(const boost::system::error_code &)> &done) {
+                self->asyncWriteToAgentServerConnection(data, bytes, done);
+            });
 }
 
 void TCPConnection::relayServerToClient() {
@@ -1029,28 +1191,25 @@ void TCPConnection::relayServerToClient() {
         return;
     }
 
-    asyncReadFromAgentServerConnection(
-            upstreamBuf_,
+    pumpRelay(
+            upstream_,
+            false,
             [self = shared_from_this()](
-                    const boost::system::error_code &ec,
-                    std::size_t bytes) {
-                if (ec || bytes == 0) {
-                    self->socketShutdown();
-                    return;
-                }
-
+                    std::array<char, BufferSize> &buffer,
+                    const std::function<void(const boost::system::error_code &, std::size_t)> &done) {
+                self->asyncReadFromAgentServerConnection(buffer, done);
+            },
+            [self = shared_from_this()](
+                    const char *data,
+                    std::size_t bytes,
+                    const std::function<void(const boost::system::error_code &)> &done) {
                 boost::asio::async_write(
                         self->socket_,
-                        boost::asio::buffer(self->upstreamBuf_.data(), bytes),
+                        boost::asio::buffer(data, bytes),
                         boost::asio::bind_executor(
                                 self->strand_,
-                                [self](const boost::system::error_code &werr, std::size_t) {
-                                    if (werr) {
-                                        self->socketShutdown();
-                                        return;
-                                    }
-
-                                    self->relayServerToClient();
+                                [done](const boost::system::error_code &ec, std::size_t) {
+                                    done(ec);
                                 }));
             });
 }
@@ -1061,30 +1220,25 @@ void TCPConnection::relayAgentToTarget() {
         return;
     }
 
-    asyncReadFromAgentConnection(
-            downstreamBuf_,
+    pumpRelay(
+            downstream_,
+            true,
             [self = shared_from_this()](
-                    const boost::system::error_code &ec,
-                    std::size_t bytes) {
-                if (ec || bytes == 0) {
-                    self->socketShutdown();
-                    return;
-                }
-
-                Usage::instance().add(self->usage_, bytes);
-
+                    std::array<char, BufferSize> &buffer,
+                    const std::function<void(const boost::system::error_code &, std::size_t)> &done) {
+                self->asyncReadFromAgentConnection(buffer, done);
+            },
+            [self = shared_from_this()](
+                    const char *data,
+                    std::size_t bytes,
+                    const std::function<void(const boost::system::error_code &)> &done) {
                 boost::asio::async_write(
                         self->client_->socket(),
-                        boost::asio::buffer(self->downstreamBuf_.data(), bytes),
+                        boost::asio::buffer(data, bytes),
                         boost::asio::bind_executor(
                                 self->strand_,
-                                [self](const boost::system::error_code &werr, std::size_t) {
-                                    if (werr) {
-                                        self->socketShutdown();
-                                        return;
-                                    }
-
-                                    self->relayAgentToTarget();
+                                [done](const boost::system::error_code &ec, std::size_t) {
+                                    done(ec);
                                 }));
             });
 }
@@ -1095,32 +1249,22 @@ void TCPConnection::relayTargetToAgent() {
         return;
     }
 
-    client_->socket().async_read_some(
-            boost::asio::buffer(upstreamBuf_),
-            boost::asio::bind_executor(
-                    strand_,
-                    [self = shared_from_this()](
-                            const boost::system::error_code &ec,
-                            std::size_t bytes) {
-                        if (ec || bytes == 0) {
-                            self->socketShutdown();
-                            return;
-                        }
-
-                        Usage::instance().add(self->usage_, bytes);
-
-                        self->asyncWriteToAgentConnection(
-                                self->upstreamBuf_.data(),
-                                bytes,
-                                [self](const boost::system::error_code &werr) {
-                                    if (werr) {
-                                        self->socketShutdown();
-                                        return;
-                                    }
-
-                                    self->relayTargetToAgent();
-                                });
-                    }));
+    pumpRelay(
+            upstream_,
+            true,
+            [self = shared_from_this()](
+                    std::array<char, BufferSize> &buffer,
+                    const std::function<void(const boost::system::error_code &, std::size_t)> &done) {
+                self->client_->socket().async_read_some(
+                        boost::asio::buffer(buffer),
+                        boost::asio::bind_executor(self->strand_, done));
+            },
+            [self = shared_from_this()](
+                    const char *data,
+                    std::size_t bytes,
+                    const std::function<void(const boost::system::error_code &)> &done) {
+                self->asyncWriteToAgentConnection(data, bytes, done);
+            });
 }
 
 void TCPConnection::startUdpAssociate() {
