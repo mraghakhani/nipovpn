@@ -10,6 +10,9 @@
 
 #ifndef _WIN32
 #include <sys/ioctl.h>
+#if defined(__linux__)
+#include <linux/sockios.h>  // SIOCOUTQ
+#endif
 #include <sys/socket.h>
 #endif
 

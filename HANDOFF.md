@@ -17,7 +17,8 @@ machine (macOS 27, arm64) against Debian 13 on the VPS unless marked otherwise.
   deadline, bounded pipelined relay, new e2e tests).
 - Local repo `~/nipovpn`, build `~/nipovpn/build/core/nipovpn` (`cmake --build build -j8`).
 - Local end-to-end bench (server + agents + origin on this Mac, no VPS needed):
-  `/tmp/nipo-venv/bin/python /tmp/local-e2e.py`.
+  `/tmp/nipo-venv/bin/python /tmp/local-e2e.py`. For the WAN-like netem setup see
+  the section above.
 - No PR opened yet: https://github.com/mraghakhani/nipovpn/pull/new/fix/server-thread-wedge
 
 ## How the system fits together
@@ -165,8 +166,8 @@ reads occupied all workers while timers and signal handlers shared their
 - Pre-existing bug, identical on pristine v3.2.0: if the origin dies mid-body, the
   client waits until its own timeout before failing. Not fixed, deliberately.
 - macOS UDP paths cannot be tested here (23 UDP tests fail with `EMSGSIZE` on both
-  fixed and pristine builds). Windows is untested. The Linux `SIOCOUTQ` branch of
-  `unsentBytes()` has not been executed on Linux.
+  fixed and pristine builds). Windows is untested. The Linux build now compiles and
+  runs in a container (see the netem section); `SIOCOUTQ` is exercised there.
 - macOS receive-buffer autotuning could not be tested (`sudo` needs a password).
   Sysctls: `recvspace/sendspace 131072`, `autorcvbufmax/autosndbufmax 4194304`.
 - `TCP_NODELAY` was only measured with both sides changed together; which side
@@ -209,6 +210,63 @@ local origin — so changes can be validated before touching the VPS:
   for relay A/B measurements.
 
 Copy them somewhere permanent if they are still useful; they live in `/tmp`.
+
+## WAN-like test setup (kernel netem, no sudo, no VPS)
+
+Loopback cannot show Nagle or receive-window behaviour, because ACKs come back in
+microseconds. A userspace proxy does not help either: it delays bytes, but the
+kernel ACKs the tunnel's TCP locally. What works is kernel-level netem between the
+agent and the server.
+
+Docker on this Mac is OrbStack, images are local (`nipovpn-wan`, built from
+`python:3.13-alpine` plus `build-base cmake boost-dev yaml-cpp-dev openssl-dev
+linux-headers iproute2 iputils bash`). Container package installs MUST go through
+the host proxy or they hang:
+
+    docker build --build-arg http_proxy=http://host.docker.internal:10808 \
+                 --build-arg https_proxy=http://host.docker.internal:10808 ...
+
+`curl` cannot be installed from apk through that proxy (its dep mirrors refuse),
+so the test clients use Python sockets instead.
+
+Topology inside one privileged container:
+
+    default ns: client + agent  --- v_host ~ netem 90ms/40mbit ~ v_srv ---  srv ns: server + origin
+
+- `ip netns add srv`, veth pair `v_host` (10.0.0.2, default ns) <-> `v_srv`
+  (10.0.0.1, `srv` ns), `tc qdisc add dev ... root netem delay 90ms rate 40mbit`
+  on both ends, `ping` shows ~180-250 ms RTT.
+- Server runs inside `srv` ns on 10.0.0.1:8443, origin on 127.0.0.1:9000 in the
+  same ns; agents and the client run in the default ns on 127.0.0.1.
+- Configs must contain BOTH `server` and `agent` blocks, otherwise the validator
+  fails with "invalid node"; the banking/polling sample config is the safe source.
+- The origin must parse absolute-URI request lines (`urlsplit`), because a plain
+  HTTP proxy request is `GET http://host/path HTTP/1.1`.
+- Stop reading a response at `Content-Length`; waiting for EOF costs one
+  `general.timeout` (10 s) and will be mistaken for slowness.
+
+Results on this link (Linux binaries built in the container):
+
+| Measurement | Result |
+| --- | --- |
+| raw TCP link | 2.56 MB/s (cap 5 MB/s, 180 ms RTT) |
+| tunnel tls+aes | 2.34 MB/s |
+| tunnel aes only | 2.57 MB/s |
+| tunnel tls only | 2.51 MB/s |
+| tunnel plain | 2.66 MB/s |
+| poll tls+aes | 2.47 MB/s |
+| tiny request, `TCP_NODELAY` | p50 571 ms |
+| tiny request, Nagle | p50 758 ms |
+
+The Nagle difference is one RTT, exactly the effect measured on the real path.
+TLS and AES cost nothing measurable. Before the 10 s EOF bug in the client was
+found, the tunnel looked like 0.62 MB/s against a 2.56 MB/s link — a fake
+regression; check the client before blaming the relay.
+
+Scripts: `/tmp/nipo-netem-test.py`, `/tmp/netem-matrix.py` (copies in
+`~/Downloads/`). Building the Linux binary in a container also caught that the
+`SIOCOUTQ` branch did not compile on Linux (missing `<linux/sockios.h>`), now
+fixed in `core/src/tcpconnection.cpp`.
 
 ## Gotchas that cost time
 
