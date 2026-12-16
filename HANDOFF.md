@@ -16,6 +16,8 @@ machine (macOS 27, arm64) against Debian 13 on the VPS unless marked otherwise.
 - Next commit on top of it — performance work (TCP_NODELAY, progress-based write
   deadline, bounded pipelined relay, new e2e tests).
 - Local repo `~/nipovpn`, build `~/nipovpn/build/core/nipovpn` (`cmake --build build -j8`).
+- Local end-to-end bench (server + agents + origin on this Mac, no VPS needed):
+  `/tmp/nipo-venv/bin/python /tmp/local-e2e.py`.
 - No PR opened yet: https://github.com/mraghakhani/nipovpn/pull/new/fix/server-thread-wedge
 
 ## How the system fits together
@@ -84,14 +86,13 @@ reads occupied all workers while timers and signal handlers shared their
    `TCPConnection::unsentBytes()` (macOS `SO_NWRITE`, Linux `SIOCOUTQ`), and
    `onTimeout()` re-arming while the send queue still drains, plus one bounded
    `drainGrace_` window after it empties.
-3. Bounded pipelined relay (`TCPConnection::RelayPipe` + `pumpRelay`): one read
-   always in flight while writes drain front-to-back, `kMaxQueued = 3` 64 KiB
-   buffers per direction, buffers recycled through a `spare` free list, serialized
-   writes (concurrent `async_write` on one socket is unsafe), errors stop the pipe
-   and `socketShutdown()`. Replaces the four sequential read->write->read loops in
-   `relayClientToServer`, `relayServerToClient`, `relayAgentToTarget`,
-   `relayTargetToAgent`. Memory bound: 3 x 64 KiB x 2 directions per connection plus
-   the in-flight read.
+3. Pipelined relay: written, measured, then **dropped**. It kept one read in flight
+   while writes drained (3 x 64 KiB buffers per direction, serialized writes).
+   Local measurement showed a consistent ~23% tunnel throughput loss on loopback
+   (699-705 vs 901-927 MB/s) with no gain in polling mode, and exact parity on a
+   simulated WAN link (90 ms one way + 5 MB/s cap: 3.71 vs 3.72 MB/s median). The
+   WAN condition that would make it pay off could not be reproduced locally, so
+   the four relay functions are back to the simple read->write loops.
 
 ## Measurements behind these decisions
 
@@ -117,8 +118,12 @@ reads occupied all workers while timers and signal handlers shared their
   agent 1 failed).
 - Pipelining A/B over the WAN (agent-side only, same server, nodejs.org 41.9 MB,
   interleaved pairs): 2.3-6.3 MB/s with no consistent winner in 4 pairs; an 8-pair
-  follow-up run was aborted. **Throughput benefit is not demonstrated** — route
-  noise dominates. Correctness is covered by the suite.
+  follow-up was aborted. Route noise dominates at 180 ms RTT.
+- Pipelining was dropped on the local evidence above. The pipelining hypothesis
+  rested on agent-side `rwnd_limited` 20-36% on the real path; with the relay back
+  to simple loops, the real-server A/B (agent-side only) is still worth doing:
+  loopback and the simulated link cannot reproduce kernel receive-window pressure
+  on the agent's own socket.
 
 ## Infrastructure
 
@@ -187,6 +192,23 @@ reads occupied all workers while timers and signal handlers shared their
    `agent.protocol` is `mixed` or `http` when testing an HTTP proxy.
 5. Optional hardening: guard against package upgrades overwriting `/usr/bin/nipovpn`;
    fix the origin-died-mid-body hang; test the Linux `SIOCOUTQ` path.
+
+## Local end-to-end bench (no SSH needed)
+
+Two scripts run the whole stack on this Mac — real server binary, real agents, a
+local origin — so changes can be validated before touching the VPS:
+
+- `/tmp/local-e2e.py` starts a server plus two agents (tunnel and polling mode),
+  then checks integrity on 64 MiB and 8 MiB downloads, an 8 MiB upload, small-request
+  latency, interleaved throughput, and four concurrent streams. It also runs a
+  second agent built from any other binary (it defaults to `/tmp/nipovpn-nopipe`)
+  so builds can be compared side by side. Result on the current tree: all checks
+  pass, ~945 MB/s tunnel on loopback.
+- `/tmp/local-ab-wan.py` puts a delay + rate-cap TCP proxy between each agent and
+  the server (default 90 ms one way, 5 MB/s per direction) to imitate a WAN link
+  for relay A/B measurements.
+
+Copy them somewhere permanent if they are still useful; they live in `/tmp`.
 
 ## Gotchas that cost time
 

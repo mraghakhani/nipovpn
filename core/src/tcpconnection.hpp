@@ -96,34 +96,6 @@ public:
     void relayAgentToTarget();
     void relayTargetToAgent();
 
-    // One direction of a relay. Reads keep flowing while writes drain in
-    // order, so a slow writer no longer stalls the reader (and with it the
-    // peer's receive window). Only one read is ever in flight, which keeps
-    // the byte order; writes go out front to back.
-    struct RelayPipe {
-        using Buffer = std::shared_ptr<std::array<char, BufferSize>>;
-        static constexpr std::size_t kMaxQueued = 3;
-
-        std::deque<std::pair<Buffer, std::size_t>> ready;
-        std::vector<Buffer> spare;
-        bool reading = false;
-        bool writing = false;
-        bool stopped = false;
-    };
-
-    using RelayReadStart = std::function<void(
-            std::array<char, BufferSize> &,
-            const std::function<void(const boost::system::error_code &, std::size_t)> &)>;
-
-    using RelayWriteStart = std::function<void(
-            const char *,
-            std::size_t,
-            const std::function<void(const boost::system::error_code &)> &)>;
-
-    void pumpRelay(RelayPipe &pipe,
-                   bool account,
-                   const RelayReadStart &startRead,
-                   const RelayWriteStart &startWrite);
 
     std::mutex relayMutex_;
 
@@ -231,9 +203,6 @@ private:
 
     std::array<char, BufferSize> downstreamBuf_;
     std::array<char, BufferSize> upstreamBuf_;
-
-    RelayPipe downstream_;
-    RelayPipe upstream_;
 
     // Progress the timer thread may read without racing the worker.
     std::atomic<std::size_t> bytesWritten_{0};
