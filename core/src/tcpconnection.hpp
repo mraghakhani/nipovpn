@@ -77,9 +77,6 @@ public:
     void asyncWriteBuffer(bool useTls,
                           const std::function<void(const boost::system::error_code &)> &done);
 
-    void writeBufferChunk(bool useTls,
-                          const std::function<void(const boost::system::error_code &, std::size_t)> &handler);
-
     // Timer-thread side of the timeout: raw shutdown(2) only, to wake a
     // worker blocked in a synchronous operation. The worker then runs the
     // full socketShutdown() when its operation returns.
@@ -132,6 +129,9 @@ private:
     // completes as soon as the kernel accepts it, so a slow reader can still
     // be draining a finished write when the idle deadline fires.
     std::size_t unsentBytes();
+
+    void writeBufferChunk(bool useTls,
+                          const std::function<void(const boost::system::error_code &, std::size_t)> &handler);
 
     void startTunnelReadFromClient();
     void startTunnelPollServer();

@@ -874,6 +874,10 @@ void TCPConnection::cancelTimeout() {
 }
 
 std::size_t TCPConnection::unsentBytes() {
+    // Called from the timer thread: the socket objects are closed on the
+    // worker under this mutex, so reading them needs the same lock.
+    std::lock_guard<std::mutex> lock(shutdownMutex_);
+
     int fd = -1;
 
     if (tlsSocket_ && tlsSocket_->lowest_layer().is_open()) {
@@ -897,6 +901,9 @@ std::size_t TCPConnection::unsentBytes() {
     if (ioctl(fd, SIOCOUTQ, &pending) == 0 && pending > 0) {
         return static_cast<std::size_t>(pending);
     }
+#else
+    // Other platforms (Windows): no query wired up, so 0 means "nothing
+    // outstanding" and the drain wait is off there.
 #endif
 
     return 0;
@@ -908,9 +915,6 @@ void TCPConnection::onTimeout(const boost::system::error_code &error) {
     if (connect_) return;
     if (closed_) return;
 
-    // A finished write can still be draining: closing now would cut the tail
-    // off a response the peer is reading. Keep waiting while the send queue
-    // shrinks, and give up once it stops shrinking.
     // A write completes as soon as the kernel accepts it, so the deadline can
     // fire while a body is still on its way to the peer. Keep waiting while
     // something is outstanding and it is still moving; give up once it stops.
@@ -923,7 +927,9 @@ void TCPConnection::onTimeout(const boost::system::error_code &error) {
         drainGrace_ = 1;
         lastUnsentBytes_ = unsent;
         lastBytesWritten_ = written;
-        resetTimeout();
+        // Re-arm on the worker's strand: the timer object is not safe to touch
+        // from this thread while the worker may be cancelling it.
+        boost::asio::post(strand_, [self = shared_from_this()]() { self->resetTimeout(); });
         return;
     }
 
@@ -933,7 +939,7 @@ void TCPConnection::onTimeout(const boost::system::error_code &error) {
         --drainGrace_;
         lastUnsentBytes_ = unsent;
         lastBytesWritten_ = written;
-        resetTimeout();
+        boost::asio::post(strand_, [self = shared_from_this()]() { self->resetTimeout(); });
         return;
     }
 

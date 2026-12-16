@@ -1727,6 +1727,35 @@ def _(env):
     check(len(body) == len(expected),
           f"slow reader lost the response: got {len(body)} of {len(expected)} bytes")
     check(sha256(body) == sha256(expected), "slow reader got a corrupted body")
+    check(sha256(body) == sha256(expected), "slow reader got a corrupted body")
+
+
+@test("a reader that stops reading is cut off after the deadline")
+def _(env):
+    # The drain rule keeps a transfer alive while the peer is still reading.
+    # A peer that stops reading must still be cut off, not held forever.
+    cfg = env.base(tls=True, tunnel=True, protocol="http")
+    cfg["general"]["timeout"] = 1
+    server = env.server(cfg)
+    agent = env.agent(cfg)
+    sock = socket.create_connection(("127.0.0.1", agent.port), timeout=60)
+    sock.settimeout(20)
+    sock.sendall(("GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+                  % env.origin.url("huge")).encode())
+    first = sock.recv(64 * 1024)
+    check(len(first) > 0, "no response before the reader stopped")
+    # Stop reading for well past the 1 s deadline, then drain.
+    time.sleep(4.0)
+    data = bytearray(first)
+    while True:
+        chunk = sock.recv(1 << 20)
+        if not chunk:
+            break
+        data += chunk
+    sock.close()
+    expected = env.origin.blobs["huge"]
+    check(len(data) < len(expected),
+          "the connection was not cut off: the whole response still arrived")
 
 
 # ---------------------------------------------------------------- runner

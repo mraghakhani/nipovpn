@@ -86,7 +86,11 @@ reads occupied all workers while timers and signal handlers shared their
    `bytesWritten_`/`writeInFlight_`, kernel unsent-byte inspection via
    `TCPConnection::unsentBytes()` (macOS `SO_NWRITE`, Linux `SIOCOUTQ`), and
    `onTimeout()` re-arming while the send queue still drains, plus one bounded
-   `drainGrace_` window after it empties.
+   `drainGrace_` window after it empties. The re-arm is posted to the connection's
+   strand and `unsentBytes()` takes `shutdownMutex_`, because `onTimeout()` runs on
+   the timer thread and Boost.Asio socket/timer objects are not thread-safe.
+   On Windows `unsentBytes()` returns 0 (no queue query wired up), so the drain
+   wait is off there.
 3. Pipelined relay: written, measured, then **dropped**. It kept one read in flight
    while writes drained (3 x 64 KiB buffers per direction, serialized writes).
    Local measurement showed a consistent ~23% tunnel throughput loss on loopback
