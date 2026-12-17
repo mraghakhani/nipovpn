@@ -154,12 +154,23 @@ reads occupied all workers while timers and signal handlers shared their
   includes `127.0.0.1`, `.ir`, `.blubank.ai`, `.websocat.com`. macOS system proxies
   are disabled. Override inherited `no_proxy` when intentionally sending loopback
   targets through the agent.
-- Arch deliverable: `~/Downloads/nipovpn-linux-amd64` (28.3 MB,
-  SHA-256 `8df59b16a5d59f5e2803662d0303b39262979fc5fd8acacfacbbd3f48375ae3a`),
-  config `~/Downloads/nipovpn-agent-arch.yaml`. yaml-cpp is statically linked because
-  Debian ships `libyaml-cpp.so.0.8` and Arch `0.9` (ABI mismatch); it needs only
-  `libssl.so.3`, `libcrypto.so.3`, glibc. Install as `nipovpn-agent.service`.
-  **Not yet confirmed running on the Arch box.**
+- Arch deliverable: `~/Downloads/nipovpn-linux-amd64` (28.1 MB,
+  SHA-256 `4bc56f3c6318c493a14cb0ff5ecbd27c4283e31cb162b1ec47d016869584e5ae`),
+  built from `cc5c1b9` (has `TCP_NODELAY`, the progress deadline and the Linux
+  `SIOCOUTQ` fix). The previous build is kept as
+  `~/Downloads/nipovpn-linux-amd64.old-bb2bb70`. Config
+  `~/Downloads/nipovpn-agent-arch.yaml`, unit `~/Downloads/nipovpn-agent.service`
+  (binary to `/usr/local/bin/nipovpn`, config to `/etc/nipovpn/agent.yaml`).
+  Needs only `libssl.so.3`, `libcrypto.so.3`, `libz.so.1`, `libzstd.so.1`,
+  `libstdc++`, glibc <= 2.41; yaml-cpp and boost_regex are static because Debian
+  ships `libyaml-cpp.so.0.8` and Arch `0.9` (ABI mismatch). Smoke-tested in a
+  container: plain HTTP proxy request, 8 MiB download with matching SHA-256, both
+  processes exit 0 on SIGTERM. **Not yet confirmed running on the Arch box.**
+  Build recipe (amd64, emulated on the Mac): Debian 13 image, deps through
+  `http_proxy=http://host.docker.internal:10808`, a shim
+  `yaml-cpp-config.cmake` pointing `YAML_CPP_LIBRARIES` at `libyaml-cpp.a`, and
+  `-DBoost_USE_STATIC_LIBS=ON`. Debian 12 is too old: its Boost 1.74 has no
+  `error_code::what()`, which `core/src/http.cpp` uses.
 
 ## Open problems / things to be careful about
 
