@@ -153,6 +153,21 @@ reads occupied all workers while timers and signal handlers shared their
   `TCP_NODELAY enabled` lines in the server log (accepted sockets and outbound
   sockets) during a temporary DEBUG window, after which `logLevel` went back to
   INFO. `/var/log/nipovpn/nipovpn.log` was truncated for that check.
+- Real-path A/B after the deploy (2026-12-17): two isolated servers on us9
+  (8443 = current build, 8444 = same source with `no_delay(false)`), two agents
+  on the Mac (8092 current, 8093 same source with `no_delay(false)`), origin on
+  the VPS loopback, tiny plain-HTTP requests interleaved in the same time window.
+  Window 1 (3 x 30 per side): NODELAY p50 663 ms / p90 2038 ms / 15 outliers of
+  90, Nagle p50 884 ms / p90 2647 ms / 23 outliers of 89 (1 failed request).
+  Window 2 (2 x 30 per side): NODELAY p50 625 ms / p90 1143 ms / 4 outliers of
+  60, Nagle p50 890 ms / p90 2486 ms / 8 outliers of 60. So the server-side
+  `TCP_NODELAY` is worth roughly 25-30 % on p50 and much more on p90. Absolute
+  numbers are far above the earlier 200 ms p50 because every request here opens
+  a new tunnel connection, and the route was slow during these windows.
+  The pre-performance build (`bb2bb70`) dropped a connection under the same
+  pattern ("stream truncated" on the agent side); it was not used for the
+  numbers. Temporary UFW rules for 8443/8444 from the Mac's IP were removed
+  afterwards; `/root/nipo-ab` is deleted.
 - Rollback, newest first: `cp /usr/bin/nipovpn.bb2bb70.bak /usr/bin/nipovpn`
   (previous build, no performance work), then
   `cp /usr/bin/nipovpn.v3.2.0.bak /usr/bin/nipovpn` (pristine v3.2.0); both need
