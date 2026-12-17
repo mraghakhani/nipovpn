@@ -145,10 +145,19 @@ reads occupied all workers while timers and signal handlers shared their
 - Production config `/etc/nipovpn/config.yaml`: `timeout: 10`,
   `server.threads: 4` (raised from 2; raises plain-HTTP polling concurrency),
   agent `threads: 16`, agent `protocol: socks5`.
-- Deployed server right now = the `bb2bb70` build. **The performance changes are
-  NOT deployed**, and the server was not rebuilt after them.
-- Rollback: `cp /usr/bin/nipovpn.v3.2.0.bak /usr/bin/nipovpn && systemctl restart
-  nipovpn-server`; config rollback: `/etc/nipovpn/config.yaml.bak-threads2`.
+- Deployed server right now = built from `6129cbf` (same code as `cc5c1b9`),
+  source `/root/nipovpn-src-perf`, installed 2026-12-17. It has `TCP_NODELAY`,
+  the progress-based write deadline and the Linux `SIOCOUTQ` fix.
+- Verified after the deploy: exit IP `207.148.26.138`; 25.5 MB download through
+  the tunnel with SHA-256 equal to the published checksum; 20
+  `TCP_NODELAY enabled` lines in the server log (accepted sockets and outbound
+  sockets) during a temporary DEBUG window, after which `logLevel` went back to
+  INFO. `/var/log/nipovpn/nipovpn.log` was truncated for that check.
+- Rollback, newest first: `cp /usr/bin/nipovpn.bb2bb70.bak /usr/bin/nipovpn`
+  (previous build, no performance work), then
+  `cp /usr/bin/nipovpn.v3.2.0.bak /usr/bin/nipovpn` (pristine v3.2.0); both need
+  `systemctl restart nipovpn-server`. Config rollback:
+  `/etc/nipovpn/config.yaml.bak-threads2`.
 - UFW has no leftover test rules (5201 and 8443 were removed).
 - Mac test/proxy env: `HTTP_PROXY`/`HTTPS_PROXY=http://127.0.0.1:10808`, `NO_PROXY`
   includes `127.0.0.1`, `.ir`, `.blubank.ai`, `.websocat.com`. macOS system proxies
@@ -180,8 +189,9 @@ reads occupied all workers while timers and signal handlers shared their
   itself is fine — the tunnel still exits through `207.148.26.138` and 443 serves.
   Likely the key was removed from `/root/.ssh/authorized_keys`, or the provider
   console changed auth. Fix via the provider's web console / rescue shell.
-- Because of that, the pipelined server binary still needs building and deploying,
-  and the server-side `TCP_NODELAY` is not in production yet.
+- SSH to `us9` works again (checked 2026-12-17), and the server build is deployed
+  and verified. The pipelining experiment stays dropped; nothing else is pending
+  on the server.
 - Pre-existing bug, identical on pristine v3.2.0: if the origin dies mid-body, the
   client waits until its own timeout before failing. Not fixed, deliberately.
 - macOS UDP paths cannot be tested here (23 UDP tests fail with `EMSGSIZE` on both
