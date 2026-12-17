@@ -855,6 +855,10 @@ void TCPConnection::resetTimeout() {
     if (!config_->general().timeout) return;
     if (closed_ || shutdownForced_) return;
 
+    // The timer object is not thread-safe: the worker cancels it and the
+    // timer thread re-arms it, so both sides hold this lock.
+    std::lock_guard<std::mutex> lock(shutdownMutex_);
+
     timeout_.cancel();
 
     timeout_.expires_after(std::chrono::seconds(config_->general().timeout));
@@ -868,6 +872,8 @@ void TCPConnection::resetTimeout() {
 
 void TCPConnection::cancelTimeout() {
     if (!config_->general().timeout) return;
+
+    std::lock_guard<std::mutex> lock(shutdownMutex_);
 
     boost::system::error_code ignored;
     timeout_.cancel();
@@ -927,9 +933,9 @@ void TCPConnection::onTimeout(const boost::system::error_code &error) {
         drainGrace_ = 1;
         lastUnsentBytes_ = unsent;
         lastBytesWritten_ = written;
-        // Re-arm on the worker's strand: the timer object is not safe to touch
-        // from this thread while the worker may be cancelling it.
-        boost::asio::post(strand_, [self = shared_from_this()]() { self->resetTimeout(); });
+        // Arm from this thread, never through the strand: the worker may be
+        // blocked in a synchronous read, and then it would never run.
+        resetTimeout();
         return;
     }
 
@@ -939,7 +945,7 @@ void TCPConnection::onTimeout(const boost::system::error_code &error) {
         --drainGrace_;
         lastUnsentBytes_ = unsent;
         lastBytesWritten_ = written;
-        boost::asio::post(strand_, [self = shared_from_this()]() { self->resetTimeout(); });
+        resetTimeout();
         return;
     }
 

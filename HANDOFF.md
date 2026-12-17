@@ -86,9 +86,13 @@ reads occupied all workers while timers and signal handlers shared their
    `bytesWritten_`/`writeInFlight_`, kernel unsent-byte inspection via
    `TCPConnection::unsentBytes()` (macOS `SO_NWRITE`, Linux `SIOCOUTQ`), and
    `onTimeout()` re-arming while the send queue still drains, plus one bounded
-   `drainGrace_` window after it empties. The re-arm is posted to the connection's
-   strand and `unsentBytes()` takes `shutdownMutex_`, because `onTimeout()` runs on
-   the timer thread and Boost.Asio socket/timer objects are not thread-safe.
+   `drainGrace_` window after it empties. `onTimeout()` runs on the timer thread,
+   so every use of the timer object (`resetTimeout()`, `cancelTimeout()`, and the
+   two direct `timeout_.cancel()` calls in the shutdown paths) and `unsentBytes()`
+   hold `shutdownMutex_`. The re-arm must NOT go through the connection's strand:
+   the worker is often blocked in a synchronous read, and a re-arm queued behind
+   it would never run, leaving the connection without any deadline. Regression
+   test: `a stalled request after a slow read is still cut off`.
    On Windows `unsentBytes()` returns 0 (no queue query wired up), so the drain
    wait is off there.
 3. Pipelined relay: written, measured, then **dropped**. It kept one read in flight

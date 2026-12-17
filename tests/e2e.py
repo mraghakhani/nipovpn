@@ -94,6 +94,9 @@ class Origin:
 
     def __init__(self):
         self.blobs = {name: os.urandom(size) for name, size in self.SIZES.items()}
+        # Four times "huge": more than both kernel socket buffers together, so a
+        # writer of this body is still blocked when the reader has not started.
+        self.blobs["giant"] = self.blobs["huge"] * 4
         blobs = self.blobs
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -1738,8 +1741,12 @@ def _(env):
     cfg["general"]["timeout"] = 1
     server = env.server(cfg)
     agent = env.agent(cfg)
-    sock = socket.create_connection(("127.0.0.1", agent.port), timeout=60)
+    # A small receive buffer, so the whole body cannot wait in the kernel:
+    # then a truncated read really means the agent cut the connection off.
+    sock = socket.socket()
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
     sock.settimeout(20)
+    sock.connect(("127.0.0.1", agent.port))
     sock.sendall(("GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
                   % env.origin.url("huge")).encode())
     first = sock.recv(64 * 1024)
@@ -1756,6 +1763,63 @@ def _(env):
     expected = env.origin.blobs["huge"]
     check(len(data) < len(expected),
           "the connection was not cut off: the whole response still arrived")
+    check(len(data) < len(expected),
+          "the connection was not cut off: the whole response still arrived")
+
+
+@test("a stalled request after a slow read is still cut off")
+def _(env):
+    # A blocked write leaves the drain rule's extra window armed. The next
+    # request then blocks the agent in a synchronous read, and the deadline
+    # must still fire: re-arming it through the worker's strand would never
+    # run, and the connection would stay open forever.
+    cfg = env.base(tls=True, tunnel=True, protocol="http")
+    cfg["general"]["timeout"] = 1
+    server = env.server(cfg)
+    agent = env.agent(cfg)
+    sock = socket.socket()
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+    sock.settimeout(30)
+    sock.connect(("127.0.0.1", agent.port))
+    sock.sendall(("GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+                  % env.origin.url("giant")).encode())
+    time.sleep(1.2)   # read nothing: one expiry sees the write still moving
+    head = b""
+    while b"\r\n\r\n" not in head:
+        chunk = sock.recv(65536)
+        if not chunk:
+            break
+        head += chunk
+    head, _, rest = head.partition(b"\r\n\r\n")
+    length = 0
+    for line in head.split(b"\r\n")[1:]:
+        key, _, value = line.partition(b":")
+        if key.lower() == b"content-length":
+            length = int(value.strip())
+    body = bytearray(rest)
+    while len(body) < length:
+        chunk = sock.recv(min(1 << 20, length - len(body)))
+        if not chunk:
+            break
+        body += chunk
+    expected = env.origin.blobs["giant"]
+    check(len(body) == len(expected),
+          f"first response was cut short: got {len(body)} of {len(expected)} bytes")
+    # Second request on the same connection: headers that never end.
+    sock.sendall(b"GET /small HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+    sock.settimeout(8.0)
+    closed = False
+    try:
+        while True:
+            if not sock.recv(65536):
+                closed = True
+                break
+    except socket.timeout:
+        closed = False     # still open: the agent never cut it off
+    except OSError:
+        closed = True      # reset by the agent
+    sock.close()
+    check(closed, "the agent never closed a stalled request after a slow read")
 
 
 # ---------------------------------------------------------------- runner
